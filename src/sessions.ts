@@ -5,16 +5,18 @@
  * translation.
  */
 
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import {
   AutonomyLevel,
+  QueuePlacement,
   ToolConfirmationOutcome,
-  createSession,
-  resumeSession,
+  type CreateSessionOptions,
   type DroidMcpServerConfig,
   type DroidSession,
+  type RequestPermissionHandlerResult,
 } from "@factory/droid-sdk/node";
+import { getDaemon } from "./daemon.js";
 import { buildPluginServer, loadPluginTools } from "./plugins.js";
 import { PROVIDER_ID } from "./catalog.js";
 import { prepareAttachments, type Attachment, type PreparedAttachments } from "./attachments.js";
@@ -26,6 +28,7 @@ import {
   findSessionFile,
   ocIdFor,
   removeDroidSessionFiles,
+  samePath,
   scanAllDroidSessions,
   scanDroidSessions,
   lastCallUsage,
@@ -67,10 +70,32 @@ const SCRIPT_TOOL = "Script";
 const BACKGROUND_COMPLETION = /^(?:task|execute|script)-completion:/;
 
 /** Outcomes a handler may return without an edited spec (ProceedEdit needs one). */
-type Outcome = Exclude<ToolConfirmationOutcome, ToolConfirmationOutcome.ProceedEdit>;
+type Outcome = Extract<RequestPermissionHandlerResult, string>;
 
+let lastIdTime = 0;
+let lastIdSeq = 0;
+
+/**
+ * Lexicographically monotonic ids (matching OpenCode's ascending id convention)
+ * so OpenChamber's `(time.created, id)` sort keeps same-millisecond messages in
+ * creation order.
+ */
 function id(prefix: string): string {
-  return `${prefix}_${randomUUID().replaceAll("-", "")}`;
+  const now = Date.now();
+  if (now > lastIdTime) {
+    lastIdTime = now;
+    lastIdSeq = 0;
+  } else {
+    lastIdSeq += 1;
+    if (lastIdSeq > 0xffff) {
+      lastIdTime += 1;
+      lastIdSeq = 0;
+    }
+  }
+  const ts = lastIdTime.toString(16).padStart(12, "0");
+  const seq = lastIdSeq.toString(16).padStart(4, "0");
+  const rand = randomBytes(8).toString("hex");
+  return `${prefix}_${ts}${seq}${rand}`;
 }
 
 /**
@@ -144,6 +169,16 @@ function autonomy(): AutonomyLevel {
   }
 }
 
+/** Comma- or whitespace-separated list from an environment variable. */
+function envList(name: string): string[] {
+  const raw = process.env[name]?.trim();
+  if (!raw) return [];
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+}
+
 interface TurnState {
   message: OCAssistantMessage;
   record: OCMessageWithParts;
@@ -172,7 +207,7 @@ interface PendingQuestion {
   resolve: (answers: string[][] | undefined) => void;
 }
 
-type AskUserHandler = NonNullable<NonNullable<Parameters<typeof createSession>[0]>["askUserHandler"]>;
+type AskUserHandler = NonNullable<CreateSessionOptions["askUserHandler"]>;
 
 export interface ManagedSession {
   info: OCSession;
@@ -190,6 +225,8 @@ export interface ManagedSession {
   /** Questions Droid is waiting on (AskUser, plan approval). */
   questions: Map<string, PendingQuestion>;
   dormant: boolean;
+  /** Last observed combined mtime of the session's .jsonl/.settings.json on disk. */
+  fileMtimeMs?: number;
   /** Settles when the in-flight turn has fully finished (events emitted). */
   turnDone: Promise<void> | undefined;
   /** Agent the UI last used for a prompt; `plan` runs the session in Droid's spec mode. */
@@ -218,6 +255,7 @@ export interface ModelEfforts {
   default: string;
 }
 export type EffortResolver = (modelID: string) => Promise<ModelEfforts | undefined>;
+export type ContextLimitRecorder = (modelID: string, limit: number) => void;
 
 export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
@@ -225,6 +263,7 @@ export class SessionManager {
   private scanCache = new Map<string, { mtimeMs: number; at: number }>();
   private scanAllCache: { mtimeMs: number; at: number } | undefined;
   private resolveEfforts: EffortResolver | undefined;
+  private recordContextLimit: ContextLimitRecorder | undefined;
 
   constructor(
     private emit: EventSink,
@@ -242,16 +281,39 @@ export class SessionManager {
     const holder: { s?: ManagedSession } = {};
     const modelId = process.env.OCDROID_MODEL?.trim();
     const append = promptAppend();
-    const droid = await createSession({
+    const preloadToolIds = envList("OCDROID_PRELOAD_TOOLS");
+    const disabledToolIds = envList("OCDROID_DISABLED_TOOLS");
+    const mcpServers = await this.pluginServers(holder, directory);
+    const baseOptions = {
       cwd: directory,
       autonomyLevel: autonomy(),
       ...(modelId ? { modelId } : {}),
+      ...(disabledToolIds.length > 0 ? { disabledToolIds } : {}),
       // Only new sessions: the SDK cannot set a system prompt when resuming one.
       ...(append !== "" ? { systemPrompt: { type: "preset" as const, preset: "droid" as const, append } } : {}),
-      permissionHandler: (p) => this.onPermission(holder.s, p),
-      askUserHandler: (p) => this.onAskUser(holder.s, p),
-      mcpServers: await this.pluginServers(holder, directory),
-    });
+      permissionHandler: (p: unknown) => this.onPermission(holder.s, p),
+      askUserHandler: (p: Parameters<AskUserHandler>[0]) => this.onAskUser(holder.s, p),
+      mcpServers,
+    };
+    const daemon = await getDaemon();
+    let droid: DroidSession;
+    if (preloadToolIds.length > 0) {
+      try {
+        droid = await daemon.sessions.create({ ...baseOptions, preloadToolIds });
+      } catch (err) {
+        if (process.env.OCDROID_PRELOAD_STRICT === "1") throw err;
+        console.error(
+          `[droid] preloadToolIds (${preloadToolIds.join(", ")}) failed, retrying without preload:`,
+          err instanceof Error ? err.message : err,
+        );
+        droid = await daemon.sessions.create(baseOptions);
+      }
+    } else {
+      droid = await daemon.sessions.create(baseOptions);
+    }
+    if (typeof title === "string" && title.trim() !== "" && title !== "New session") {
+      await daemon.sessions.rename(droid.id, title).catch(() => undefined);
+    }
 
     const now = Date.now();
     const info: OCSession = {
@@ -286,6 +348,7 @@ export class SessionManager {
     // Announce the real model after session.created so the client already knows
     // the session when the switch marker lands in its transcript.
     this.applyModel(managed, droid.settings.modelId);
+    this.backfillContextLimit(droid, droid.settings.modelId);
     this.persistMeta(managed);
     return info;
   }
@@ -324,8 +387,9 @@ export class SessionManager {
    */
   private watchUsage(s: ManagedSession, droid: DroidSession): void {
     droid.onNotification((n) => {
-      const inner = (n.params as { notification?: Json } | undefined)?.notification;
-      if (inner !== undefined) this.onBackgroundNotification(s, inner);
+      const raw = n as unknown as Json;
+      const inner = ((raw.params as { notification?: Json } | undefined)?.notification ?? raw) as Json;
+      this.onBackgroundNotification(s, inner);
       if (inner?.type === "droid_working_state_changed" || inner?.type === "session_compacted") {
         this.onCompactionNotification(s, inner);
         return;
@@ -392,23 +456,19 @@ export class SessionManager {
   }
 
   /**
-   * Hand a message to a running turn. `stream()` allows one call per session, so
-   * this goes through the session's own client, which is not public API; any
+   * Hand a message to a running turn via SDK 0.12's `queueMessage()` API; any
    * failure falls back to waiting for the turn to end.
    */
   private async steer(s: ManagedSession, droid: DroidSession, text: string, userID: string, media: PreparedAttachments): Promise<boolean> {
     if (s.turn === undefined || s.preparing === true || s.manualCompaction === true || s.autoCompaction !== undefined) return false;
     if (s.turnAbort?.signal.aborted === true) return false;
-    const client = (droid as unknown as { _client?: { addUserMessage?: (params: Json) => Promise<unknown> } })._client;
-    if (typeof client?.addUserMessage !== "function") return false;
     const hasMedia = media.images.length > 0 || media.files.length > 0;
     const body = text.trim() === "" && hasMedia ? "See the attached file." : text;
     try {
-      await client.addUserMessage({
-        text: body,
-        userMessageSource: "sdk",
+      await droid.queueMessage(body, {
         ...(media.images.length > 0 ? { images: media.images } : {}),
         ...(media.files.length > 0 ? { files: media.files } : {}),
+        queuePlacement: QueuePlacement.EndOfTurn,
       });
     } catch {
       return false;
@@ -464,28 +524,29 @@ export class SessionManager {
     background.done();
   }
 
-  /** Spawn a droid process for a dormant session and adopt it as live. */
+  /** Attach to a dormant session via the shared daemon without clobbering its saved settings. */
   private async revive(s: ManagedSession): Promise<DroidSession> {
     if (s.droid !== undefined) return s.droid;
     const holder = { s };
-    const droid = await resumeSession(s.droidSessionId, {
+    const daemon = await getDaemon();
+    const droid = await daemon.sessions.resume(s.droidSessionId, {
       permissionHandler: (p) => this.onPermission(holder.s, p),
       askUserHandler: (p) => this.onAskUser(holder.s, p),
       mcpServers: await this.pluginServers(holder, s.info.directory),
     });
-    await this.configure(droid);
     this.watchUsage(s, droid);
     s.droid = droid;
     s.dormant = false;
     this.ensureMessages(s);
     this.applyModel(s, droid.settings.modelId);
+    this.backfillContextLimit(droid, droid.settings.modelId);
     return droid;
   }
 
   list(directory?: string): OCSession[] {
     if (directory !== undefined) {
       this.ensureScanned(directory);
-      return [...this.sessions.values()].map((s) => s.info).filter((s) => s.directory === directory);
+      return [...this.sessions.values()].map((s) => s.info).filter((s) => samePath(s.directory, directory));
     }
     return [...this.sessions.values()].filter((s) => !s.dormant).map((s) => s.info);
   }
@@ -513,30 +574,49 @@ export class SessionManager {
   }
 
   /**
-   * PATCH /session/{id}: rename and/or archive. `title` is only touched when
-   * actually sent, otherwise an archive-only PATCH would blank the title.
+   * PATCH /session/{id}: rename and/or archive/unarchive. Writes directly to
+   * Droid through the shared daemon for both dormant and live sessions so
+   * Factory App and OpenChamber stay in sync.
    */
-  update(
+  async update(
     sessionId: string,
     patch: { title?: string | undefined; archived?: number | undefined; metadata?: Record<string, unknown> | undefined },
-  ): OCSession | undefined {
+  ): Promise<OCSession | undefined> {
     const s = this.get(sessionId);
     if (!s) return undefined;
-    if (typeof patch.title === "string" && patch.title !== "") {
+    const needsDaemon = (typeof patch.title === "string" && patch.title.trim() !== "") || patch.archived !== undefined;
+    const daemon = needsDaemon ? await getDaemon() : undefined;
+
+    if (typeof patch.title === "string" && patch.title.trim() !== "") {
+      await daemon!.sessions.rename(s.droidSessionId, patch.title);
       s.info.title = patch.title;
       s.titleLocked = true;
-      if (s.droid !== undefined) void s.droid.rename({ title: patch.title }).catch(() => undefined);
     }
     if (patch.archived !== undefined) {
-      if (patch.archived > 0) s.info.time.archived = patch.archived;
-      else delete s.info.time.archived;
+      if (patch.archived > 0) {
+        await daemon!.sessions.archive(s.droidSessionId);
+        s.info.time.archived = patch.archived;
+      } else {
+        await daemon!.sessions.unarchive(s.droidSessionId);
+        delete s.info.time.archived;
+      }
     }
     if (patch.metadata !== undefined) {
       if (Object.keys(patch.metadata).length > 0) s.info.metadata = patch.metadata;
       else delete s.info.metadata;
+      this.persistMeta(s);
+    }
+    if (needsDaemon) {
+      const file = findSessionFile(s.droidSessionId, s.info.directory);
+      const scanned = file === undefined ? undefined : scanSessionFile(file, { includeEmpty: true });
+      if (scanned !== undefined) {
+        s.fileMtimeMs = scanned.mtimeMs;
+        if (patch.archived !== undefined && patch.archived > 0 && scanned.archivedAt !== undefined) {
+          s.info.time.archived = scanned.archivedAt;
+        }
+      }
     }
     s.info.time.updated = Date.now();
-    this.persistMeta(s);
     this.emit(s.info.directory, { type: "session.updated", properties: { info: s.info } });
     return s.info;
   }
@@ -597,11 +677,14 @@ export class SessionManager {
     const s = this.get(sessionId);
     if (s === undefined) throw new Error(`unknown session: ${sessionId}`);
     const droid = await this.revive(s);
+    let changed = false;
     if (s.model === undefined || s.model.modelID !== ref.modelID) {
       await droid.updateSettings({ modelId: ref.modelID });
       this.applyModel(s, droid.settings.modelId || ref.modelID);
+      changed = true;
     }
     await this.applyReasoningEffort(droid, s.model?.modelID ?? ref.modelID, variant);
+    if (changed) this.backfillContextLimit(droid, s.model?.modelID ?? ref.modelID);
     return s.model ?? { providerID: PROVIDER_ID, modelID: ref.modelID };
   }
 
@@ -624,6 +707,22 @@ export class SessionManager {
 
   setEffortResolver(resolver: EffortResolver): void {
     this.resolveEfforts = resolver;
+  }
+
+  setContextLimitRecorder(recorder: ContextLimitRecorder): void {
+    this.recordContextLimit = recorder;
+  }
+
+  /** opportunistically backfill a model's context window from a live session. */
+  private backfillContextLimit(droid: DroidSession, modelId: unknown): void {
+    if (this.recordContextLimit === undefined || typeof modelId !== "string" || modelId === "") return;
+    const record = this.recordContextLimit;
+    void droid
+      .getContextStats()
+      .then((stats) => {
+        if (Number.isFinite(stats.limit) && stats.limit > 0) record(modelId, stats.limit);
+      })
+      .catch(() => undefined);
   }
 
   /** Single funnel for "Droid is now running this model": adopt, persist, tell the UI. */
@@ -784,21 +883,38 @@ export class SessionManager {
     const s = this.get(sessionId);
     if (s === undefined) throw new Error(`unknown session: ${sessionId}`);
     const cutAt = messageID === undefined ? undefined : this.droidCutPoint(s, messageID);
-    // Forking through the session's own handle invalidates that handle ("replaced
-    // by" the fork), which would break the parent mid-turn. A throwaway process
-    // resumed on the same session forks it and leaves the parent untouched.
-    const reader = await resumeSession(s.droidSessionId, {});
+    const daemon = await getDaemon();
+    const title = this.forkTitle(s);
+    const runFork = async (): Promise<string> =>
+      cutAt === undefined
+        ? (await daemon.sessions.fork(s.droidSessionId, { title })).newSessionId
+        : (
+            await daemon.sessions.rewind(s.droidSessionId, {
+              messageId: cutAt,
+              filesToRestore: [],
+              filesToDelete: [],
+              forkTitle: title,
+            })
+          ).newSessionId;
+    const forkViaResume = async (): Promise<string> => {
+      const reader = await daemon.sessions.resume(s.droidSessionId, {});
+      try {
+        return await runFork();
+      } finally {
+        await reader.close().catch(() => undefined);
+      }
+    };
     let droidId: string;
-    try {
-      const title = this.forkTitle(s);
-      const forked =
-        cutAt === undefined
-          ? await reader.fork({ title })
-          : (await reader.rewind({ messageId: cutAt, filesToRestore: [], filesToDelete: [], forkTitle: title })).session;
-      droidId = forked.id;
-      await forked.close().catch(() => undefined);
-    } finally {
-      await reader.close().catch(() => undefined);
+    if (s.droid === undefined) {
+      droidId = await forkViaResume();
+    } else {
+      try {
+        droidId = await runFork();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("No active session found")) throw err;
+        droidId = await forkViaResume();
+      }
     }
 
     let file = findSessionFile(droidId, s.info.directory);
@@ -806,18 +922,11 @@ export class SessionManager {
       await new Promise((resolve) => setTimeout(resolve, 100));
       file = findSessionFile(droidId, s.info.directory);
     }
-    const scanned = file === undefined ? undefined : scanSessionFile(file);
+    const scanned = file === undefined ? undefined : scanSessionFile(file, { includeEmpty: true });
     if (scanned === undefined) throw new Error("forked session was not written to disk");
 
-    const now = Date.now();
-    this.store.set(ocIdFor(droidId), {
-      droidSessionId: droidId,
-      directory: s.info.directory,
-      title: scanned.title,
-      ...(s.model !== undefined ? { model: { providerID: s.model.providerID, modelID: s.model.modelID } } : {}),
-      created: now,
-      updated: now,
-    });
+    // Do NOT set OpenCode parentID on forked sessions: OpenChamber treats any
+    // session with parentID as a read-only subagent session and disables input.
     const child = this.adopt(scanned);
     child.titleLocked = true;
     this.emit(child.info.directory, { type: "session.created", properties: { info: child.info } });
@@ -839,12 +948,19 @@ export class SessionManager {
 
     const file = findSessionFile(s.droidSessionId, s.info.directory);
     const droidIds = file === undefined ? [] : userMessageDroidIds(file);
+    if (droidIds.includes(messageID)) return messageID;
     const typed = messages.filter(isTyped);
-    const direct = droidIds.find((raw) => messages[cut]!.info.id === `msg_${raw.replace(/[^A-Za-z0-9_]/g, "_")}`);
+    const target = messages[cut]!;
+    const direct = droidIds.find((raw) => target.info.id === `msg_${raw.replace(/[^A-Za-z0-9_]/g, "_")}` || target.info.id === raw);
     if (direct !== undefined) return direct;
-    const found = droidIds[typed.indexOf(messages[cut]!)];
-    if (found === undefined || droidIds.length !== typed.length) throw new Error(`cannot map message ${messageID} to the Droid transcript`);
-    return found;
+    const idx = typed.indexOf(target);
+    const found = droidIds[idx];
+    if (found !== undefined && droidIds.length === typed.length) return found;
+    // Fallback when counts differ (e.g. optimistic message or context-injected record):
+    // align from the end of the transcript if indices still land inside droidIds.
+    const fromEnd = droidIds.length - (typed.length - idx);
+    if (fromEnd >= 0 && fromEnd < droidIds.length) return droidIds[fromEnd];
+    throw new Error(`cannot map message ${messageID} to the Droid transcript`);
   }
 
   /** "<title> (fork #n)", numbered after the highest fork of the same title in the directory. */
@@ -852,7 +968,7 @@ export class SessionManager {
     const base = s.info.title.replace(/ \(fork #\d+\)$/, "");
     let highest = 0;
     for (const other of this.sessions.values()) {
-      if (other.info.directory !== s.info.directory) continue;
+      if (!samePath(other.info.directory, s.info.directory)) continue;
       const m = /^(.*) \(fork #(\d+)\)$/.exec(other.info.title);
       if (m !== null && m[1] === base) highest = Math.max(highest, Number(m[2]));
     }
@@ -919,7 +1035,12 @@ export class SessionManager {
       // The next model call will report the real size; until then Droid's estimate
       // keeps the pre-compaction figure from lingering.
       const stats = await droid.getContextStats().catch(() => undefined);
-      if (stats !== undefined && stats.used > 0) record.tokens = usageToTokens({ input: stats.used, output: 0, cacheRead: 0 });
+      if (stats !== undefined) {
+        if (stats.used > 0) record.tokens = usageToTokens({ input: stats.used, output: 0, cacheRead: 0 });
+        if (Number.isFinite(stats.limit) && stats.limit > 0 && s.model?.modelID) {
+          this.recordContextLimit?.(s.model.modelID, stats.limit);
+        }
+      }
       const file = findSessionFile(s.droidSessionId, s.info.directory);
       const written = file === undefined ? undefined : latestCompactionSummary(file);
       if (written !== undefined) (s.compactedIds ??= new Set()).add(written.id);
@@ -964,7 +1085,7 @@ export class SessionManager {
     const { user, record, card } = this.openCompaction(s, true);
     s.autoCompaction = { record, card };
     if (turn === undefined) return;
-    const next = this.newAssistantMessage(s, user.info.id);
+    const next = this.newAssistantMessage(s, user.info.id, Math.max(Date.now(), record.time.created + 1));
     const nextRecord: OCMessageWithParts = { info: next, parts: [] };
     s.messages?.push(nextRecord);
     turn.message = next;
@@ -996,12 +1117,12 @@ export class SessionManager {
     await this.sessions.get(sessionId)?.turnDone;
   }
 
-  private newAssistantMessage(s: ManagedSession, parentID: string): OCAssistantMessage {
+  private newAssistantMessage(s: ManagedSession, parentID: string, created = Date.now()): OCAssistantMessage {
     return {
       id: id("msg"),
       sessionID: s.info.id,
       role: "assistant",
-      time: { created: Date.now() },
+      time: { created },
       parentID,
       modelID: s.model?.modelID ?? "unknown",
       providerID: s.model?.providerID ?? PROVIDER_ID,
@@ -1365,12 +1486,17 @@ export class SessionManager {
   private onAskUser(s: ManagedSession | undefined, params: Parameters<AskUserHandler>[0]): ReturnType<AskUserHandler> {
     if (s === undefined) return Promise.resolve({ cancelled: true, answers: [] });
     const asked = params as unknown as Json;
+    const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
     const questions = questionsOf(asked);
     const toolUseId = typeof asked.toolCallId === "string" ? asked.toolCallId : undefined;
     return this.ask(s, questions, toolUseId).then((answers) => {
       if (answers === undefined) return { cancelled: true, answers: [] };
       return {
-        answers: questions.map((q, index) => ({ index, question: q.question, answer: (answers[index] ?? []).join(", ") })),
+        answers: questions.map((q, i) => ({
+          index: typeof rawQuestions[i]?.index === "number" ? rawQuestions[i]!.index : i + 1,
+          question: q.question,
+          answer: (answers[i] ?? []).join(", "),
+        })),
       };
     });
   }
@@ -1407,7 +1533,16 @@ export class SessionManager {
   // restore: dormant sessions backed by Droid's session files
   // ------------------------------------------------------------------
 
+  private refreshDormantIfStale(s: ManagedSession): void {
+    if (!s.dormant) return;
+    const file = findSessionFile(s.droidSessionId, s.info.directory);
+    if (file === undefined) return;
+    const sc = scanSessionFile(file);
+    if (sc !== undefined && sc.mtimeMs !== s.fileMtimeMs) this.refreshDormant(s, sc);
+  }
+
   private ensureMessages(s: ManagedSession): OCMessageWithParts[] {
+    this.refreshDormantIfStale(s);
     if (s.messages === undefined) {
       const file = findSessionFile(s.droidSessionId, s.info.directory);
       s.messages =
@@ -1423,28 +1558,59 @@ export class SessionManager {
     return s.messages;
   }
 
-  private knownDroidIds(): Set<string> {
-    return new Set([...this.sessions.values()].map((s) => s.droidSessionId));
+  private reconcileScanned(scanned: ScannedSession[], directoryFilter?: string): void {
+    const seenIds = new Set<string>();
+    for (const sc of scanned) {
+      const ocId = ocIdFor(sc.droidSessionId);
+      seenIds.add(ocId);
+      const existing = this.sessions.get(ocId);
+      if (existing === undefined) {
+        this.adopt(sc);
+      } else if (existing.dormant && existing.fileMtimeMs !== sc.mtimeMs) {
+        this.refreshDormant(existing, sc);
+      }
+    }
+    // Prune dormant sessions whose files were removed outside this adapter (e.g. Factory App).
+    for (const [ocId, existing] of [...this.sessions.entries()]) {
+      if (!existing.dormant) continue;
+      if (directoryFilter !== undefined && !samePath(existing.info.directory, directoryFilter)) continue;
+      if (!seenIds.has(ocId)) this.sessions.delete(ocId);
+    }
   }
 
   private ensureScanned(directory: string): void {
     const mtimeMs = droidSessionsMtime(directory);
-    if (mtimeMs === undefined) return;
+    if (mtimeMs === undefined) {
+      this.reconcileScanned([], directory);
+      return;
+    }
     const cached = this.scanCache.get(directory);
-    if (cached !== undefined && cached.mtimeMs === mtimeMs && Date.now() - cached.at < 5_000) return;
+    if (cached !== undefined && cached.mtimeMs === mtimeMs && Date.now() - cached.at < 2_000) return;
     this.scanCache.set(directory, { mtimeMs, at: Date.now() });
-    const known = this.knownDroidIds();
-    for (const sc of scanDroidSessions(directory)) if (!known.has(sc.droidSessionId)) this.adopt(sc);
+    this.reconcileScanned(scanDroidSessions(directory), directory);
   }
 
   private ensureAllScanned(): void {
     const mtimeMs = droidSessionsMtime();
-    if (mtimeMs === undefined) return;
+    if (mtimeMs === undefined) {
+      this.reconcileScanned([]);
+      return;
+    }
     const cached = this.scanAllCache;
-    if (cached !== undefined && cached.mtimeMs === mtimeMs && Date.now() - cached.at < 5_000) return;
+    if (cached !== undefined && cached.mtimeMs === mtimeMs && Date.now() - cached.at < 2_000) return;
     this.scanAllCache = { mtimeMs, at: Date.now() };
-    const known = this.knownDroidIds();
-    for (const sc of scanAllDroidSessions()) if (!known.has(sc.droidSessionId)) this.adopt(sc);
+    this.reconcileScanned(scanAllDroidSessions());
+  }
+
+  private refreshDormant(s: ManagedSession, sc: ScannedSession): void {
+    s.info.title = sc.title;
+    s.info.time.updated = sc.updated;
+    if (sc.archivedAt !== undefined) s.info.time.archived = sc.archivedAt;
+    else delete s.info.time.archived;
+    s.model = sc.modelId !== undefined ? { providerID: PROVIDER_ID, modelID: sc.modelId } : undefined;
+    s.titleLocked = sc.titleManuallySet;
+    s.fileMtimeMs = sc.mtimeMs;
+    s.messages = undefined;
   }
 
   private adopt(sc: ScannedSession): ManagedSession {
@@ -1454,13 +1620,13 @@ export class SessionManager {
       id: ocId,
       projectID: sc.directory,
       directory: sc.directory,
-      title: reg?.title ?? sc.title,
+      title: sc.title,
       version: ADAPTER_VERSION,
       ...(reg?.metadata !== undefined ? { metadata: reg.metadata } : {}),
       time: {
         created: sc.created,
-        updated: Math.max(sc.updated, reg?.updated ?? 0),
-        ...(reg?.archived ? { archived: reg.archived } : {}),
+        updated: sc.updated,
+        ...(sc.archivedAt !== undefined ? { archived: sc.archivedAt } : {}),
       },
     };
     const managed: ManagedSession = {
@@ -1469,12 +1635,13 @@ export class SessionManager {
       droid: undefined,
       messages: undefined,
       status: { type: "idle" },
-      model: reg?.model !== undefined ? { providerID: reg.model.providerID, modelID: reg.model.modelID } : undefined,
+      model: sc.modelId !== undefined ? { providerID: PROVIDER_ID, modelID: sc.modelId } : undefined,
       turn: undefined,
-      titleLocked: reg?.title !== undefined,
+      titleLocked: sc.titleManuallySet,
       pending: new Map(),
       questions: new Map(),
       dormant: true,
+      fileMtimeMs: sc.mtimeMs,
       turnDone: undefined,
     };
     this.sessions.set(ocId, managed);
@@ -1487,7 +1654,7 @@ export class SessionManager {
     if (droidId === undefined) return undefined;
     const file = findSessionFile(droidId);
     if (file === undefined) return undefined;
-    const sc = scanSessionFile(file);
+    const sc = scanSessionFile(file, { includeEmpty: true });
     return sc === undefined ? undefined : this.adopt(sc);
   }
 
@@ -1495,12 +1662,7 @@ export class SessionManager {
     this.store.set(s.info.id, {
       droidSessionId: s.droidSessionId,
       directory: s.info.directory,
-      ...(s.titleLocked ? { title: s.info.title } : {}),
-      ...(s.info.time.archived !== undefined ? { archived: s.info.time.archived } : {}),
       ...(s.info.metadata !== undefined ? { metadata: s.info.metadata } : {}),
-      ...(s.model !== undefined ? { model: { providerID: s.model.providerID, modelID: s.model.modelID } } : {}),
-      created: s.info.time.created,
-      updated: s.info.time.updated,
     });
   }
 

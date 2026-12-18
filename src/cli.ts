@@ -12,6 +12,10 @@
  *   openchamber-droid serve --hostname 127.0.0.1 --port 4096 [--directory /path]
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { configureDaemon } from "./daemon.js";
 import { AdapterServer } from "./server.js";
 
 function arg(name: string, fallback: string): string {
@@ -24,12 +28,71 @@ function arg(name: string, fallback: string): string {
   return fallback;
 }
 
-// OpenChamber >= 2.0.4 probes `<binary> --version` and requires opencode
-// >= 2.0.15 (major 2); advertise the v2 API contract this adapter implements.
+/**
+ * Load optional KEY=VALUE lines from `~/.config/openchamber-droid-connector/env`
+ * (or `OCDROID_ENV_FILE`) without overriding variables already in `process.env`.
+ * Makes configuring options like `OCDROID_PRELOAD_TOOLS=mcp:niubash` effortless
+ * when OpenChamber Desktop launches the adapter without a login shell.
+ */
+function loadEnvFile(): void {
+  const stateDir = process.env.OCDROID_STATE_DIR ?? join(homedir(), ".config", "openchamber-droid-connector");
+  const envFile = process.env.OCDROID_ENV_FILE ?? join(stateDir, "env");
+  if (!existsSync(envFile)) return;
+  try {
+    for (const rawLine of readFileSync(envFile, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "" || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      let val = line.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key !== "" && (process.env[key] === undefined || process.env[key] === "")) {
+        process.env[key] = val;
+      }
+    }
+  } catch {
+    /* optional env file */
+  }
+}
+
+function loadApiKeyAndConfigureSdk(): void {
+  const stateDir = process.env.OCDROID_STATE_DIR ?? join(homedir(), ".config", "openchamber-droid-connector");
+  const keyFile = process.env.OCDROID_KEY_FILE ?? join(stateDir, "api-key");
+  if (!process.env.FACTORY_API_KEY && existsSync(keyFile)) {
+    try {
+      const key = readFileSync(keyFile, "utf8").trim();
+      if (key !== "") process.env.FACTORY_API_KEY = key;
+    } catch {
+      /* handled by SDK auth error if missing */
+    }
+  }
+
+  let execPath = process.env.DROID_PATH?.trim();
+  if (!execPath && process.platform === "win32") {
+    const defaultBin = join(homedir(), "bin", "droid.exe");
+    if (existsSync(defaultBin)) execPath = defaultBin;
+  }
+  if (execPath || process.env.FACTORY_API_KEY) {
+    configureDaemon({
+      ...(process.env.FACTORY_API_KEY ? { apiKey: process.env.FACTORY_API_KEY } : {}),
+      ...(execPath ? { execPath } : {}),
+    });
+  }
+}
+
+// OpenChamber probes `<binary> --version`; default advertises the v2 contract
+// and can be overridden via OCDROID_CLI_VERSION (e.g. "1.18.31") if needed.
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
-  console.log("opencode v2.0.18");
+  const ver = process.env.OCDROID_CLI_VERSION?.trim() || "2.0.18";
+  console.log(`opencode v${ver.replace(/^v/, "")}`);
   process.exit(0);
 }
+
+loadEnvFile();
+loadApiKeyAndConfigureSdk();
 
 const serveMode = process.argv[2] === "serve";
 

@@ -136,7 +136,7 @@ export function parseAttachmentNote(text: string): { text: string; saved: Attach
   if (at < 0) return { text, saved: [] };
   const saved: Attachment[] = [];
   for (const line of text.slice(at).split("\n")) {
-    const m = /^- (\/.+) \(([^()]*)\)\]?$/.exec(line.trim());
+    const m = /^- ((?:\/|[A-Za-z]:[\\/]|\\\\).+) \(([^()]*)\)\]?$/.exec(line.trim());
     if (m !== null) saved.push({ mime: m[2] === "unknown type" ? "application/octet-stream" : m[2]!, filename: basename(m[1]!), url: pathToFileURL(m[1]!).href });
   }
   return { text: text.slice(0, at), saved };

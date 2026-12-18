@@ -9,6 +9,7 @@
  * and MCP handlers only receive the call's arguments.
  */
 
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSdkMcpServer, tool, type DroidTool, type SdkMcpServer } from "@factory/droid-sdk/node";
 import { z } from "zod";
@@ -83,7 +84,7 @@ function pluginUrls(): string[] {
     const spec = Array.isArray(entry) ? entry[0] : entry;
     if (typeof spec !== "string") continue;
     if (spec.startsWith("file://")) urls.push(spec);
-    else if (spec.startsWith("/")) urls.push(pathToFileURL(spec).href);
+    else if (isAbsolute(spec)) urls.push(pathToFileURL(spec).href);
     else console.error(`[plugins] skipping "${spec}": only local plugin files are supported`);
   }
   return urls;

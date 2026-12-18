@@ -9,7 +9,7 @@ OpenChamber 通过 `settings.opencodeBinary` 把它当作 `opencode serve` 来�
 
 ## 要求
 
-- Linux 或 macOS(未支持 Windows:`bin/opencode-droid` 是 POSIX shell 脚本)
+- Linux、macOS 或 Windows(Windows 使用 `bin/opencode-droid.cmd`)
 - Node 22+
 - 已安装的 `droid`,以及一个 **Factory API key**。`@factory/droid-sdk` 读不到 `droid` 命令行的登录态,所以必须提供 key,二选一:
   - 环境变量 `FACTORY_API_KEY`
@@ -59,6 +59,9 @@ contrib/quota-patch/patch-openchamber-quota.sh appimage OpenChamber-1.24.2-linux
 | `OCDROID_DEBUG_LOG` | 上述日志文件,默认系统临时目录下的 `openchamber-droid-debug.log` |
 | `OCDROID_DEBUG_NOTIFICATIONS` | 文件路径;设置后把 Droid 的每条原始通知(类型、id、适配器当时的回合状态)追加到该文件,用于排查“某段输出没有实时显示” |
 | `OCDROID_PLUGINS` | 设为 `0` 则不加载 `OPENCODE_CONFIG_CONTENT` 里的插件工具 |
+| `OCDROID_PRELOAD_TOOLS` | 逗号或空格分隔的预加载工具列表(如 `mcp:niubash`),新会话首轮即可直接调用,无需 `ToolSearch`;失败时默认记录日志并降级(设 `OCDROID_PRELOAD_STRICT=1` 改为报错) |
+| `OCDROID_DISABLED_TOOLS` | 逗号或空格分隔的禁用工具列表(如 `Execute`) |
+| `OCDROID_ENV_FILE` | 可选的 `KEY=VALUE` 环境配置文件,默认 `~/.config/openchamber-droid-connector/env`(不覆盖已设置的环境变量,方便桌面端启动时配置) |
 | `OCDROID_SYSTEM_APPEND` | 追加到新会话系统提示词的文字,缺省让 Droid 用用户的语言回答(含 AskUser 的问题/选项与计划正文);设为空字符串则不追加。只对新建会话生效,Droid SDK 恢复旧会话时不能设置系统提示 |
 
 ## Programmatic Tool Calling(`script_only`)

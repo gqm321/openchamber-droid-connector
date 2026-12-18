@@ -3,13 +3,18 @@
  * translated into OpenCode v2 Provider/Model shapes and cached for the adapter
  * lifetime. All models are exposed under one provider, `droid`, so a model id
  * alone identifies what Droid runs.
+ *
+ * Context window limits are never probed with throwaway sessions at startup
+ * (which previously leaked empty "New Session" entries into local/cloud
+ * history). Instead, limits are loaded from a persistent cache on disk and
+ * backfilled opportunistically from real sessions via `getContextStats()`.
  */
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { AutonomyLevel, createSession, listModels, type ModelInfo } from "@factory/droid-sdk/node";
-import { removeDroidSessionFiles } from "./session-store.js";
+import type { ModelInfo } from "@factory/droid-sdk/node";
+import { getDaemon } from "./daemon.js";
 
 export const PROVIDER_ID = "droid";
 
@@ -56,8 +61,55 @@ export interface Catalog {
   efforts?: Record<string, { supported: string[]; default: string }>;
 }
 
-/** Wall-clock cap so a stuck probe cannot hold up the model list. */
-const CONTEXT_PROBE_TIMEOUT_MS = 20_000;
+function contextLimitsFile(stateDir?: string): string {
+  const dir = stateDir ?? process.env.OCDROID_STATE_DIR ?? join(homedir(), ".config", "openchamber-droid-connector");
+  return join(dir, "context-limits.json");
+}
+
+function readCachedLimits(file: string): Map<string, number> {
+  const out = new Map<string, number>();
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (raw !== null && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) out.set(k, v);
+      }
+    }
+  } catch {
+    /* missing or corrupt cache: start empty */
+  }
+  return out;
+}
+
+function writeCachedLimits(file: string, limits: Map<string, number>): void {
+  try {
+    mkdirSync(join(file, ".."), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(limits), null, 2));
+    renameSync(tmp, file);
+  } catch {
+    /* best-effort cache */
+  }
+}
+
+let cachedLimits: Map<string, number> | undefined;
+
+/**
+ * Record a model's context window size observed from a real session, updating
+ * both the in-memory catalog (if already loaded) and the persistent cache.
+ */
+export function recordContextLimit(catalog: Catalog | undefined, modelId: string, limit: number, stateDir?: string): void {
+  if (modelId === "" || !Number.isFinite(limit) || limit <= 0) return;
+  if (catalog !== undefined) {
+    const model = catalog.providers[0]?.models[modelId];
+    if (model !== undefined) model.limit.context = limit;
+  }
+  const file = contextLimitsFile(stateDir);
+  cachedLimits ??= readCachedLimits(file);
+  if (cachedLimits.get(modelId) === limit) return;
+  cachedLimits.set(modelId, limit);
+  writeCachedLimits(file, cachedLimits);
+}
 
 function toOCModel(m: ModelInfo, contextLimit: number): OCv2Model {
   const image = m.noImageSupport !== true;
@@ -84,50 +136,6 @@ function toOCModel(m: ModelInfo, contextLimit: number): OCv2Model {
   };
 }
 
-/**
- * Droid's model list carries no context size, but a live session reports the
- * input limit of whichever model/effort it is set to. Switch one throwaway
- * session through every model (settings only, no LLM call) and read it back.
- * A model that cannot be probed keeps 0, which the UI treats as "unknown".
- */
-async function probeContextLimits(directory: string, models: ModelInfo[]): Promise<Map<string, number>> {
-  const limits = new Map<string, number>();
-  const probe = async (): Promise<void> => {
-    const session = await createSession({ cwd: directory, autonomyLevel: AutonomyLevel.Off });
-    try {
-      for (const m of models) {
-        // The router picks a concrete model per request, so a session cannot report its size.
-        if (m.kind === "router") continue;
-        try {
-          await session.updateSettings({ modelId: m.id, reasoningEffort: m.defaultReasoningEffort });
-          const { limit } = await session.getContextStats();
-          if (Number.isFinite(limit) && limit > 0) limits.set(m.id, limit);
-        } catch (err) {
-          console.error(`[catalog] no context size for ${m.id}:`, err instanceof Error ? err.message : err);
-        }
-      }
-    } finally {
-      await session.close().catch(() => undefined);
-      // The probe session would otherwise show up in Droid's history and the sidebar.
-      removeDroidSessionFiles(session.id, directory);
-    }
-  };
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      probe(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("context probe timed out")), CONTEXT_PROBE_TIMEOUT_MS);
-      }),
-    ]);
-  } catch (err) {
-    console.error("[catalog] context probe failed:", err instanceof Error ? err.message : err);
-  } finally {
-    clearTimeout(timer);
-  }
-  return limits;
-}
-
 /** The model Droid itself would pick: env override, then the user's settings. */
 function configuredDefaultModel(): string | undefined {
   const fromEnv = process.env.OCDROID_MODEL?.trim();
@@ -145,16 +153,18 @@ function configuredDefaultModel(): string | undefined {
   return undefined;
 }
 
-export async function loadCatalog(directory: string): Promise<Catalog> {
-  const models = await listModels({ includeDisabled: false });
-  const contextLimits = await probeContextLimits(directory, models);
+export async function loadCatalog(_directory?: string, stateDir?: string): Promise<Catalog> {
+  const daemon = await getDaemon();
+  const models = await daemon.models.list({ includeDisabled: false });
+  const file = contextLimitsFile(stateDir);
+  cachedLimits = readCachedLimits(file);
   const preferred = configuredDefaultModel();
   const ordered = [...models].sort((a, b) => (a.id === preferred ? -1 : b.id === preferred ? 1 : 0));
 
   const provider: OCv2Provider = { id: PROVIDER_ID, name: "Droid", source: "config", env: [], options: {}, models: {} };
   const efforts: NonNullable<Catalog["efforts"]> = {};
   for (const m of ordered) {
-    provider.models[m.id] = toOCModel(m, contextLimits.get(m.id) ?? 0);
+    provider.models[m.id] = toOCModel(m, cachedLimits.get(m.id) ?? 0);
     efforts[m.id] = { supported: m.supportedReasoningEfforts.map(String), default: String(m.defaultReasoningEffort) };
   }
 

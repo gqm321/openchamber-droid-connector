@@ -1,14 +1,13 @@
 /**
  * Durable session registry + Droid session-file discovery.
  *
- * Droid already persists every session as JSONL under
- * `~/.factory/sessions/<cwd with / replaced by ->/<sessionId>.jsonl` (first
- * line: a `session_start` record with id, title and cwd), so the adapter never
- * needs its own transcript store. It keeps only:
+ * Droid's own files under
+ * `~/.factory/sessions/<cwd with / replaced by ->/<sessionId>.jsonl` and
+ * `<sessionId>.settings.json` are the single source of truth for session
+ * title, parent, archive state, model, and transcript.
  *
- *   1. a scan of that directory to rebuild the sidebar after a restart, and
- *   2. a small registry JSON for adapter-owned metadata Droid does not keep
- *      (the archive flag, the last model chosen from the UI).
+ * `SessionStore` persists only adapter-owned UI metadata (`metadata`) that
+ * Droid itself does not store.
  *
  * OpenChamber session ids are derived from the Droid session id (`ses_` + the
  * UUID without hyphens), so they are stable across restarts and reversible.
@@ -23,12 +22,13 @@ import {
   readSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -49,9 +49,18 @@ export function droidSessionsRoot(): string {
   return join(homedir(), ".factory", "sessions");
 }
 
-/** Droid's per-cwd session directory name. */
+/** Compare two filesystem paths, accounting for Windows separator and case differences. */
+export function samePath(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (process.platform !== "win32") return false;
+  return resolve(a).toLowerCase() === resolve(b).toLowerCase();
+}
+
+/** Droid's per-cwd session directory name (e.g. `-home-user-proj` or `-D-Workspaces-OpenCode`). */
 export function droidSessionDirName(cwd: string): string {
-  return cwd.replaceAll("/", "-").replaceAll("\\", "-").replaceAll(":", "-");
+  const trimmed = cwd.replace(/[\\/]+$/, "");
+  const encoded = trimmed.replaceAll(":", "").replace(/[\\/]+/g, "-");
+  return encoded.startsWith("-") ? encoded : `-${encoded}`;
 }
 
 /** One session discovered on disk, not (yet) backed by a live droid process. */
@@ -60,21 +69,21 @@ export interface ScannedSession {
   path: string;
   directory: string;
   title: string;
+  titleManuallySet: boolean;
+  parentDroidId?: string;
+  archivedAt?: number;
+  modelId?: string;
+  reasoningEffort?: string;
   created: number;
   updated: number;
+  mtimeMs: number;
 }
 
 /** Adapter-owned metadata that Droid's files do not carry. */
 export interface SessionRegistryEntry {
   droidSessionId: string;
   directory: string;
-  title?: string;
-  /** Archive timestamp (absent/0 = live), OpenChamber's archive toggle. */
-  archived?: number;
   metadata?: Record<string, unknown>;
-  model?: { providerID: string; modelID: string };
-  created: number;
-  updated: number;
 }
 
 const HEAD_BYTES = 16 * 1024;
@@ -90,35 +99,92 @@ function readHead(path: string): string {
   }
 }
 
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+  if (typeof value === "string" && value !== "") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return undefined;
+}
+
 interface SessionStartRecord {
   type?: string;
   id?: unknown;
   title?: unknown;
+  isSessionTitleManuallySet?: unknown;
+  parent?: unknown;
   cwd?: unknown;
   decompSessionType?: unknown;
 }
 
-export function scanSessionFile(path: string): ScannedSession | undefined {
-  const fileName = path.slice(path.lastIndexOf("/") + 1);
+interface SessionSettingsRecord {
+  model?: unknown;
+  reasoningEffort?: unknown;
+  archivedAt?: unknown;
+  archived?: unknown;
+}
+
+export function scanSessionFile(path: string, options?: { includeEmpty?: boolean }): ScannedSession | undefined {
+  const fileName = basename(path);
   const droidSessionId = fileName.slice(0, -".jsonl".length);
   if (!UUID_RE.test(droidSessionId)) return undefined;
+  const head = readHead(path);
+  const newlineAt = head.indexOf("\n");
+  const firstLine = newlineAt >= 0 ? head.slice(0, newlineAt) : head;
   let rec: SessionStartRecord;
   try {
-    rec = JSON.parse(readHead(path).split("\n", 1)[0] ?? "") as SessionStartRecord;
+    rec = JSON.parse(firstLine) as SessionStartRecord;
   } catch {
     return undefined;
   }
   if (rec.type !== "session_start" || typeof rec.cwd !== "string" || rec.cwd === "") return undefined;
   // Mission/worker sessions are Droid internals, not user conversations.
   if (rec.decompSessionType !== undefined && rec.decompSessionType !== null) return undefined;
+  // Factory App hides empty 0-message sessions (a lone `session_start` line with no transcript).
+  const hasTranscript = newlineAt >= 0 && head.slice(newlineAt + 1).trim() !== "";
+  if (options?.includeEmpty !== true && !hasTranscript) return undefined;
+
   const st = statSync(path);
+  let mtimeMs = st.mtimeMs;
+  let archivedAt: number | undefined;
+  let modelId: string | undefined;
+  let reasoningEffort: string | undefined;
+
+  const settingsPath = path.replace(/\.jsonl$/, ".settings.json");
+  if (existsSync(settingsPath)) {
+    try {
+      const settingsStat = statSync(settingsPath);
+      if (settingsStat.mtimeMs > mtimeMs) mtimeMs = settingsStat.mtimeMs;
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as SessionSettingsRecord;
+      if (typeof settings.model === "string" && settings.model !== "") modelId = settings.model;
+      if (typeof settings.reasoningEffort === "string" && settings.reasoningEffort !== "") {
+        reasoningEffort = settings.reasoningEffort;
+      }
+      archivedAt = parseTimestampMs(settings.archivedAt);
+      if (archivedAt === undefined && settings.archived === true) {
+        archivedAt = Math.floor(settingsStat.mtimeMs);
+      }
+    } catch {
+      /* corrupt or mid-write settings file: keep jsonl fields */
+    }
+  }
+
+  const parentDroidId = typeof rec.parent === "string" && UUID_RE.test(rec.parent) ? rec.parent : undefined;
+
   return {
     droidSessionId,
     path,
     directory: rec.cwd,
     title: typeof rec.title === "string" && rec.title !== "" ? rec.title : `Droid session ${droidSessionId.slice(0, 8)}`,
+    titleManuallySet: rec.isSessionTitleManuallySet === true,
+    ...(parentDroidId !== undefined ? { parentDroidId } : {}),
+    ...(archivedAt !== undefined ? { archivedAt } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     created: Math.floor(st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs),
-    updated: Math.floor(st.mtimeMs),
+    updated: Math.floor(mtimeMs),
+    mtimeMs,
   };
 }
 
@@ -145,7 +211,7 @@ function scanDir(dir: string): ScannedSession[] {
 /** Sessions Droid recorded for `directory`. The header cwd is authoritative. */
 export function scanDroidSessions(directory: string): ScannedSession[] {
   return scanDir(join(droidSessionsRoot(), droidSessionDirName(directory)))
-    .filter((s) => s.directory === directory)
+    .filter((s) => samePath(s.directory, directory))
     .sort((a, b) => b.updated - a.updated);
 }
 
@@ -161,18 +227,34 @@ export function scanAllDroidSessions(): ScannedSession[] {
   return dirs.flatMap((d) => scanDir(join(root, d))).sort((a, b) => b.updated - a.updated);
 }
 
-/** Newest mtime across the sessions root and its subdirectories (scan cache key). */
-export function droidSessionsMtime(directory?: string): number | undefined {
-  const root = droidSessionsRoot();
+/** Newest mtime across a session directory and its `.jsonl`/`.settings.json` files. */
+function dirFilesMtime(dir: string): number | undefined {
   try {
-    if (directory !== undefined) return statSync(join(root, droidSessionDirName(directory))).mtimeMs;
-    let newest = statSync(root).mtimeMs;
-    for (const name of readdirSync(root)) {
+    let newest = statSync(dir).mtimeMs;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".jsonl") && !name.endsWith(".settings.json")) continue;
       try {
-        newest = Math.max(newest, statSync(join(root, name)).mtimeMs);
+        const m = statSync(join(dir, name)).mtimeMs;
+        if (m > newest) newest = m;
       } catch {
         /* vanished mid-scan */
       }
+    }
+    return newest;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Newest mtime across the sessions root and its subdirectories/files (scan cache key). */
+export function droidSessionsMtime(directory?: string): number | undefined {
+  const root = droidSessionsRoot();
+  try {
+    if (directory !== undefined) return dirFilesMtime(join(root, droidSessionDirName(directory)));
+    let newest = statSync(root).mtimeMs;
+    for (const name of readdirSync(root)) {
+      const m = dirFilesMtime(join(root, name));
+      if (m !== undefined && m > newest) newest = m;
     }
     return newest;
   } catch {
@@ -224,23 +306,39 @@ export function lastCallUsage(raw: unknown): LastCallUsage | undefined {
   return usage.input + usage.output + usage.cacheRead > 0 ? usage : undefined;
 }
 
-/** Delete a Droid session's transcript, settings and their `.bak` copies. */
+/** Delete a Droid session's transcript, settings, `.bak`/lock files, script artifacts, and snapshot manifest. */
 export function removeDroidSessionFiles(droidSessionId: string, directory?: string): void {
+  if (!UUID_RE.test(droidSessionId)) return;
   const file = findSessionFile(droidSessionId, directory);
-  if (file === undefined) return;
-  for (const suffix of ["", ".bak"].flatMap((b) => [`.jsonl${b}`, `.settings.json${b}`])) {
-    const p = file.replace(/\.jsonl$/, suffix);
-    try {
-      if (existsSync(p)) unlinkSync(p);
-    } catch {
-      /* already gone */
+  if (file !== undefined) {
+    for (const suffix of [".jsonl", ".jsonl.bak", ".settings.json", ".settings.json.bak", ".jsonl.events.lock"]) {
+      const p = file.replace(/\.jsonl$/, suffix);
+      try {
+        if (existsSync(p)) rmSync(p, { recursive: true, force: true });
+      } catch {
+        /* already gone */
+      }
     }
+  }
+  const factoryRoot = join(homedir(), ".factory");
+  const scriptArtifactsDir = join(factoryRoot, "artifacts", "scripts", droidSessionId);
+  try {
+    if (existsSync(scriptArtifactsDir)) rmSync(scriptArtifactsDir, { recursive: true, force: true });
+  } catch {
+    /* best-effort artifact cleanup */
+  }
+  const snapshotManifest = join(factoryRoot, "snapshots", "manifests", `${droidSessionId}.snapshots.json`);
+  try {
+    if (existsSync(snapshotManifest)) unlinkSync(snapshotManifest);
+  } catch {
+    /* best-effort manifest cleanup */
   }
 }
 
 /**
- * Persistent oc-session-id to metadata registry. Atomic writes, lazy load; a
- * corrupt file degrades to an empty map.
+ * Persistent oc-session-id to UI metadata registry. Atomic writes, lazy load; a
+ * corrupt file degrades to an empty map. Only stores OpenChamber-specific
+ * `metadata` that Droid's session files do not carry.
  */
 export class SessionStore {
   private readonly file: string;
@@ -257,11 +355,12 @@ export class SessionStore {
     try {
       const raw = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, SessionRegistryEntry>;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.droidSessionId === "string" && typeof v.directory === "string") {
-          if (v.model !== undefined && (typeof v.model.providerID !== "string" || typeof v.model.modelID !== "string")) {
-            delete v.model;
-          }
-          this.entries.set(k, v);
+        if (v && typeof v.droidSessionId === "string" && typeof v.directory === "string" && v.metadata !== undefined) {
+          this.entries.set(k, {
+            droidSessionId: v.droidSessionId,
+            directory: v.directory,
+            metadata: v.metadata,
+          });
         }
       }
     } catch {
@@ -277,7 +376,7 @@ export class SessionStore {
       writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.load()), null, 2));
       renameSync(tmp, this.file);
     } catch {
-      /* best-effort: the registry only holds cosmetic metadata */
+      /* best-effort: the registry only holds OpenChamber UI metadata */
     }
   }
 
@@ -286,7 +385,15 @@ export class SessionStore {
   }
 
   set(ocSessionId: string, entry: SessionRegistryEntry): void {
-    this.load().set(ocSessionId, entry);
+    if (entry.metadata === undefined || Object.keys(entry.metadata).length === 0) {
+      this.remove(ocSessionId);
+      return;
+    }
+    this.load().set(ocSessionId, {
+      droidSessionId: entry.droidSessionId,
+      directory: entry.directory,
+      metadata: entry.metadata,
+    });
     this.persist();
   }
 

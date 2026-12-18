@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { SessionManager } from "./sessions.js";
 import { attachmentsOf } from "./attachments.js";
 import { agentDescription, getAgentName, getExposedAgentNames } from "./agent-name.js";
-import { loadCatalog, type Catalog } from "./catalog.js";
+import { loadCatalog, recordContextLimit, type Catalog } from "./catalog.js";
+import { stopDaemon } from "./daemon.js";
 import {
   defaultV2Model,
   flattenModels,
@@ -32,6 +33,16 @@ const DEBUG_LOG = process.env.OCDROID_DEBUG_LOG ?? join(tmpdir(), "openchamber-d
 // method". Report no version so upgrade-status returns available:null and the UI
 // shows no prompt. Set OCDROID_OPENCODE_COMPAT_VERSION to advertise one on purpose.
 const OPENCODE_COMPAT_VERSION = process.env.OCDROID_OPENCODE_COMPAT_VERSION?.trim() || null;
+
+const REVERT_UNSUPPORTED_MESSAGE =
+  "Factory Droid does not support in-place session revert/unrevert. Use Fork to branch from an earlier message, and use git or Factory App Rewind to restore files.";
+
+/** Extract an explicit archive/unarchive update from a PATCH body (`null` or `0` unarchives). */
+function archivedFromBody(time: { archived?: number | null } | undefined): number | undefined {
+  if (time === undefined || !("archived" in time)) return undefined;
+  if (time.archived === null) return 0;
+  return typeof time.archived === "number" && Number.isFinite(time.archived) ? time.archived : undefined;
+}
 
 /**
  * `archived` list filter per SDK v2 (`boolean | "true" | "false"`):
@@ -85,19 +96,26 @@ export class AdapterServer {
   private sseClients = new Map<ServerResponse, "v1" | "v2">();
   private v2events = new V2EventTranslator();
   private catalogPromise: Promise<Catalog> | undefined;
+  private loadedCatalog: Catalog | undefined;
   private actualPort: number | undefined;
 
   constructor(private options: AdapterServerOptions) {
     this.sessions = new SessionManager((directory, event) => this.broadcast(directory, event), undefined, options.defaultDirectory);
     this.sessions.setEffortResolver(async (modelID) => (await this.catalog()).efforts?.[modelID]);
+    this.sessions.setContextLimitRecorder((modelID, limit) => recordContextLimit(this.loadedCatalog, modelID, limit));
     this.server = createServer((req, res) => void this.route(req, res));
   }
 
   private catalog(): Promise<Catalog> {
-    this.catalogPromise ??= loadCatalog(this.options.defaultDirectory).catch((err) => {
-      console.error("[catalog] failed to load models from droid:", err);
-      return { providers: [], defaults: {} };
-    });
+    this.catalogPromise ??= loadCatalog(this.options.defaultDirectory)
+      .then((cat) => {
+        this.loadedCatalog = cat;
+        return cat;
+      })
+      .catch((err) => {
+        console.error("[catalog] failed to load models from droid:", err);
+        return { providers: [], defaults: {} };
+      });
     return this.catalogPromise;
   }
 
@@ -108,8 +126,7 @@ export class AdapterServer {
     });
     const addr = this.server.address();
     this.actualPort = typeof addr === "object" && addr !== null ? addr.port : this.options.port;
-    // Loading the catalog probes every model's context size (a few seconds); start it
-    // now so the first model-list request does not pay for it.
+    // Warm the model catalog via `listModels()` (no probe session created).
     void this.catalog();
   }
 
@@ -121,6 +138,7 @@ export class AdapterServer {
   async stop(): Promise<void> {
     for (const res of this.sseClients.keys()) res.end();
     await this.sessions.disposeAll();
+    await stopDaemon();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 
@@ -268,8 +286,16 @@ export class AdapterServer {
           this.json(res, 200, this.sessions.get(sessionId!)!.info);
           return;
         case "PATCH ": {
-          const body = (await this.body(req)) as { title?: string; time?: { archived?: number }; metadata?: unknown };
-          this.json(res, 200, this.sessions.update(sessionId!, { title: body.title, archived: body.time?.archived, metadata: metadataFromBody(body.metadata) }));
+          const body = (await this.body(req)) as { title?: string; time?: { archived?: number | null }; metadata?: unknown };
+          this.json(
+            res,
+            200,
+            await this.sessions.update(sessionId!, {
+              title: body.title,
+              archived: archivedFromBody(body.time),
+              metadata: metadataFromBody(body.metadata),
+            }),
+          );
           return;
         }
         case "DELETE ":
@@ -328,6 +354,15 @@ export class AdapterServer {
           } catch (err) {
             this.compactFailed(res, sessionId!, err);
           }
+          return;
+        }
+        case "POST /revert":
+        case "POST /unrevert": {
+          this.json(res, 501, {
+            name: "NotImplemented",
+            error: REVERT_UNSUPPORTED_MESSAGE,
+            data: { message: REVERT_UNSUPPORTED_MESSAGE },
+          });
           return;
         }
         default:
@@ -715,8 +750,12 @@ export class AdapterServer {
           return;
         }
         case "PATCH ": {
-          const body = (await this.body(req)) as { title?: string; time?: { archived?: number }; metadata?: unknown };
-          this.sessions.update(sessionId, { title: body.title, archived: body.time?.archived, metadata: metadataFromBody(body.metadata) });
+          const body = (await this.body(req)) as { title?: string; time?: { archived?: number | null }; metadata?: unknown };
+          await this.sessions.update(sessionId, {
+            title: body.title,
+            archived: archivedFromBody(body.time),
+            metadata: metadataFromBody(body.metadata),
+          });
           res.writeHead(204).end();
           return;
         }
@@ -819,6 +858,18 @@ export class AdapterServer {
         }
         case "GET /inbox": {
           this.json(res, 200, { data: [] });
+          return;
+        }
+        case "POST /revert":
+        case "POST /unrevert":
+        case "POST /revert/stage":
+        case "DELETE /revert":
+        case "POST /revert/commit": {
+          this.json(res, 501, {
+            name: "NotImplemented",
+            error: REVERT_UNSUPPORTED_MESSAGE,
+            data: { message: REVERT_UNSUPPORTED_MESSAGE },
+          });
           return;
         }
         case "GET /diff":
