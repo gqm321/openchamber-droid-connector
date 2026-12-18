@@ -90,9 +90,124 @@ function answersOf(text: string): string[][] {
   return [...text.matchAll(/^\[answer\][ \t]*(.*)$/gm)].map((m) => (m[1] ?? "").split(", ").filter((a) => a !== ""));
 }
 
+interface DroidDiffLine {
+  type?: unknown;
+  content?: unknown;
+  lineNumber?: { old?: unknown; new?: unknown } | unknown;
+}
+
+/**
+ * Turn Droid's Edit tool_result JSON (`{ file_path, diffLines, linesAdded, linesRemoved }`)
+ * into the unified-diff metadata shape OpenChamber's DiffViewer expects.
+ */
+function editMetadata(output: string): Json {
+  let parsed: Json;
+  try {
+    const raw: unknown = JSON.parse(output);
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+    parsed = raw as Json;
+  } catch {
+    return {};
+  }
+  if (!Array.isArray(parsed.diffLines) || parsed.diffLines.length === 0) return {};
+
+  interface NormLine {
+    prefix: " " | "+" | "-";
+    text: string;
+    oldLine?: number;
+    newLine?: number;
+  }
+
+  const hunks: NormLine[][] = [];
+  let current: NormLine[] = [];
+  let lastOld: number | undefined;
+  let lastNew: number | undefined;
+  let countedAdds = 0;
+  let countedDels = 0;
+
+  for (const rawItem of parsed.diffLines as DroidDiffLine[]) {
+    if (rawItem === null || typeof rawItem !== "object") continue;
+    const prefix: " " | "+" | "-" | undefined =
+      rawItem.type === "unchanged" ? " " : rawItem.type === "added" ? "+" : rawItem.type === "removed" ? "-" : undefined;
+    if (prefix === undefined || typeof rawItem.content !== "string") continue;
+
+    const ln = rawItem.lineNumber !== null && typeof rawItem.lineNumber === "object" ? (rawItem.lineNumber as { old?: unknown; new?: unknown }) : undefined;
+    const oldLine = typeof ln?.old === "number" && Number.isFinite(ln.old) ? ln.old : undefined;
+    const newLine = typeof ln?.new === "number" && Number.isFinite(ln.new) ? ln.new : undefined;
+
+    const jumped =
+      current.length > 0 &&
+      ((oldLine !== undefined && lastOld !== undefined && oldLine > lastOld + 1) ||
+        (newLine !== undefined && lastNew !== undefined && newLine > lastNew + 1));
+    if (jumped) {
+      hunks.push(current);
+      current = [];
+    }
+
+    const subLines = rawItem.content.replace(/\r\n/g, "\n").replace(/\r/g, "").split("\n");
+    for (let i = 0; i < subLines.length; i += 1) {
+      current.push({
+        prefix,
+        text: subLines[i]!,
+        ...(oldLine !== undefined ? { oldLine: oldLine + i } : {}),
+        ...(newLine !== undefined ? { newLine: newLine + i } : {}),
+      });
+      if (prefix === "+") countedAdds += 1;
+      else if (prefix === "-") countedDels += 1;
+    }
+    if (oldLine !== undefined) lastOld = oldLine + subLines.length - 1;
+    if (newLine !== undefined) lastNew = newLine + subLines.length - 1;
+  }
+  if (current.length > 0) hunks.push(current);
+  if (hunks.length === 0) return {};
+
+  const filePath = str(parsed.file_path) ?? str(parsed.filePath) ?? str(parsed.path);
+  const headerPath = (filePath ?? "file").replaceAll("\\", "/");
+  const lines: string[] = [`--- a/${headerPath}`, `+++ b/${headerPath}`];
+
+  for (const hunk of hunks) {
+    let oldCount = 0;
+    let newCount = 0;
+    let firstOld: number | undefined;
+    let firstNew: number | undefined;
+    for (const l of hunk) {
+      if (l.prefix === " " || l.prefix === "-") {
+        oldCount += 1;
+        firstOld ??= l.oldLine;
+      }
+      if (l.prefix === " " || l.prefix === "+") {
+        newCount += 1;
+        firstNew ??= l.newLine;
+      }
+    }
+    const oldStart = oldCount === 0 ? Math.max(0, (firstNew ?? 1) - 1) : (firstOld ?? 1);
+    const newStart = newCount === 0 ? Math.max(0, (firstOld ?? 1) - 1) : (firstNew ?? 1);
+    lines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (const l of hunk) lines.push(`${l.prefix}${l.text}`);
+  }
+
+  const patch = lines.join("\n");
+  const additions = typeof parsed.linesAdded === "number" && Number.isFinite(parsed.linesAdded) ? parsed.linesAdded : countedAdds;
+  const deletions = typeof parsed.linesRemoved === "number" && Number.isFinite(parsed.linesRemoved) ? parsed.linesRemoved : countedDels;
+
+  return {
+    diff: patch,
+    filediff: {
+      ...(filePath !== undefined ? { file: filePath } : {}),
+      patch,
+      diff: patch,
+      additions,
+      deletions,
+    },
+    ...(filePath !== undefined ? { files: [{ filePath, patch, additions, deletions }] } : {}),
+  };
+}
+
 /** Extra `metadata` a completed tool part carries so OpenChamber's renderers have what they expect. */
 export function toolMetadata(tool: string, output: string): Json {
-  return tool === "question" ? { answers: answersOf(output) } : {};
+  if (tool === "question") return { answers: answersOf(output) };
+  if (tool === "edit") return editMetadata(output);
+  return {};
 }
 
 /** Droid names an MCP server's tool `<server>___<tool>`; plugin tools are served by the `openchamber` server. */
@@ -119,6 +234,18 @@ export function mapTool(name: string, input: Json): MappedTool {
         tool: "bash",
         input: { ...input, command, ...(description !== undefined ? { description } : {}) },
         title: shorten(description ?? command),
+      };
+    }
+    case "niubash__niu_exec":
+    case "niubash___niu_exec":
+    case "mcp:niubash/niu_exec": {
+      const command = str(input.command) ?? "";
+      const cwd = str(input.cwd);
+      const description = cwd !== undefined ? `niubash (${cwd})` : "niubash";
+      return {
+        tool: "niubash",
+        input: { ...input, command, description },
+        title: shorten(command || description),
       };
     }
     case "Read":
