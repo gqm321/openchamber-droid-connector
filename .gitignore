@@ -7,3 +7,6 @@ pi-probe-events.jsonl
 
 # Local reference clones of upstream projects (not part of this repo)
 reference/
+
+# Local unpacked OpenChamber 1.24.2 Desktop binaries
+OpenChamber-1.24.2-win-x64/
