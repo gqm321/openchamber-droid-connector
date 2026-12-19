@@ -1,30 +1,43 @@
 #!/usr/bin/env node
 /**
- * Idempotent UI patcher for OpenChamber 1.24.2 external `resources/web-dist/assets/`.
+ * Idempotent UI patcher for OpenChamber 1.24.2 on Linux (`resources/web-dist/assets/`
+ * from an unpacked AppImage or `@openchamber/web/dist/assets/`).
  *
  * Applies four quality-of-life fixes for running OpenChamber 1.24.2 with
- * `openchamber-droid-connector` on Windows:
+ * `openchamber-droid-connector` on Linux:
  *   1. Adds the `factory` ("Factory (Droid)") provider entry to the Quota UI.
  *   2. Preserves paragraph breaks and bold styling in reasoning traces (Gemini).
  *   3. Renders `compact` tool card output as Markdown.
- *   4. Splits shell tool cards into `PowerShell` (`bash`) and `Niubash` (`niubash`)
- *      while keeping terminal icons, syntax highlighting, ANSI stripping, duration
- *      badges, and git refresh triggers for both.
+ *   4. Keeps `bash` labeled "Shell Command" while adding a separate `Niubash`
+ *      (`niubash`) shell tool card with terminal icons, syntax highlighting,
+ *      ANSI stripping, duration badges, and git refresh triggers.
  *
  * Usage:
- *   node contrib/openchamber-1.24-patch/patch-openchamber-1.24-ui.mjs <path-to-resources-dir>
+ *   node contrib/openchamber-1.24-patch/patch-openchamber-1.24-ui-linux.mjs <path-to-resources-or-web-dir>
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const resourcesDir = process.argv[2];
-if (!resourcesDir) {
-  console.error("Usage: node patch-openchamber-1.24-ui.mjs <OpenChamber-1.24.2/resources>");
+const targetDir = process.argv[2];
+if (!targetDir) {
+  console.error("Usage: node patch-openchamber-1.24-ui-linux.mjs <openchamber-patched/resources | @openchamber/web>");
   process.exit(1);
 }
 
-const assetsDir = join(resolve(resourcesDir), "web-dist", "assets");
+const resolvedTarget = resolve(targetDir);
+const candidateAssetsDirs = [
+  join(resolvedTarget, "web-dist", "assets"),
+  join(resolvedTarget, "dist", "assets"),
+  resolvedTarget,
+];
+const assetsDir = candidateAssetsDirs.find((dir) => existsSync(join(dir, "useAppFontEffects-DcdrFv2Z.js")));
+
+if (!assetsDir) {
+  console.error(`Expected OpenChamber 1.24.2 assets not found under: ${resolvedTarget}`);
+  process.exit(1);
+}
+
 const jsFile = join(assetsDir, "useAppFontEffects-DcdrFv2Z.js");
 const cssFile = join(assetsDir, "index-AgOdanig.css");
 
@@ -68,7 +81,7 @@ const jsPatches = [
   },
   {
     name: "reasoning-preserve-paragraphs",
-    from: 'Rue=t=>typeof t!="string"||t.trim().length===0?"":t.split(`\n`).map(e=>e.replace(/^>\\s?/,"").trim()).filter(Boolean).join(`\n`)',
+    from: 'Rue=t=>typeof t!="string"||t.trim().length===0?"":t.split(`\n`).map(e=>e.replace(/^>\\s?/,"").trimEnd()).filter(e=>e.trim().length>0).join(`\n`).trim()',
     to: 'Rue=t=>typeof t!="string"||t.trim().length===0?"":t.split(`\n`).map(e=>e.replace(/^>\\s?/,"").trimEnd()).join(`\n`).replace(/\\n{3,}/g,`\n\n`).trim()',
   },
   {
@@ -89,7 +102,7 @@ const jsPatches = [
   {
     name: "shell-display-names",
     from: 'bash:{displayName:"Shell Command",category:"system",outputLanguage:"text",inputFields:[{key:"command",label:"Command",type:"command",language:"bash"},{key:"description",label:"Description",type:"text"},{key:"timeout",label:"Timeout (ms)",type:"text"}]}',
-    to: 'bash:{displayName:"PowerShell",category:"system",outputLanguage:"text",inputFields:[{key:"command",label:"Command",type:"command",language:"bash"},{key:"description",label:"Description",type:"text"},{key:"timeout",label:"Timeout (ms)",type:"text"}]},niubash:{displayName:"Niubash",category:"system",outputLanguage:"text",inputFields:[{key:"command",label:"Command",type:"command",language:"bash"},{key:"description",label:"Description",type:"text"},{key:"timeout",label:"Timeout (ms)",type:"text"}]}',
+    to: 'bash:{displayName:"Shell Command",category:"system",outputLanguage:"text",inputFields:[{key:"command",label:"Command",type:"command",language:"bash"},{key:"description",label:"Description",type:"text"},{key:"timeout",label:"Timeout (ms)",type:"text"}]},niubash:{displayName:"Niubash",category:"system",outputLanguage:"text",inputFields:[{key:"command",label:"Command",type:"command",language:"bash"},{key:"description",label:"Description",type:"text"},{key:"timeout",label:"Timeout (ms)",type:"text"}]}',
   },
   {
     name: "shell-command-extractor",
@@ -176,7 +189,7 @@ const jsPatches = [
 const cssPatches = [
   {
     name: "reasoning-bold-emphasis",
-    from: '.markdown-content.markdown-reasoning strong,.markdown-content.markdown-reasoning b,.markdown-content.markdown-reasoning [data-markdown=strong],.markdown-content.markdown-reasoning [data-markdown=bold]{font-weight:400!important;font-style:inherit!important}',
+    from: '.markdown-content.markdown-reasoning strong,.markdown-content.markdown-reasoning b,.markdown-content.markdown-reasoning [data-markdown=strong],.markdown-content.markdown-reasoning [data-markdown=bold]{font-weight:inherit!important;color:inherit!important;font-style:inherit!important}',
     to: '.markdown-content.markdown-reasoning strong,.markdown-content.markdown-reasoning b,.markdown-content.markdown-reasoning [data-markdown=strong],.markdown-content.markdown-reasoning [data-markdown=bold]{font-weight:600!important;color:var(--surface-foreground)!important;font-style:inherit!important}',
   },
 ];
