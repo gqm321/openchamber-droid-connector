@@ -137,6 +137,7 @@ Droid 的 `Task` 工具可以启动子智能体(内置 `explorer`、`worker`,或
 - `script_only` 下看不到脚本源码与 `console.log` 输出(需要给 OpenChamber 前端打补丁)
 - 子智能体自己的工作过程(子会话)在界面里不可见,只能看到 `Task` 工具卡片和最后的汇报
 - 附件只处理 v1 接口(OpenChamber 1.24.x);v2 `/prompt` 接口未处理附件
+- 两端 `/btw` 会话各自隔离:Factory Droid / Factory App 自身的隐藏 `/btw` 会话(`~/.factory/sessions/btw/` 或带 `btw-fork` / `btwSource` 标记)会被适配器过滤,不会出现在 OpenChamber 侧边栏;OpenChamber 端创建的 `/btw` 走普通分叉并通过客户端元数据隐藏,在 Factory App 侧边栏仍会显示为普通会话(标题 `btw: ...`)
 - 只在 OpenChamber 1.24.x 验证,未测 2.x
 
 ## 测试(需真实 droid)

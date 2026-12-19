@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -123,9 +123,27 @@ interface SessionSettingsRecord {
   reasoningEffort?: unknown;
   archivedAt?: unknown;
   archived?: unknown;
+  btwSource?: unknown;
+  tags?: unknown;
+}
+
+/** Droid stores normal per-cwd sessions under `-<encoded-path>`; special dirs like `btw` and `<uuid>` are not project lists. */
+function isProjectSessionDir(name: string): boolean {
+  return name.startsWith("-");
+}
+
+function isBtwForkSettings(settings: SessionSettingsRecord): boolean {
+  if (settings.btwSource !== undefined && settings.btwSource !== null) return true;
+  if (Array.isArray(settings.tags)) {
+    return settings.tags.some(
+      (tag) => tag !== null && typeof tag === "object" && (tag as { name?: unknown }).name === "btw-fork",
+    );
+  }
+  return false;
 }
 
 export function scanSessionFile(path: string, options?: { includeEmpty?: boolean }): ScannedSession | undefined {
+  if (basename(dirname(path)) === "btw") return undefined;
   const fileName = basename(path);
   const droidSessionId = fileName.slice(0, -".jsonl".length);
   if (!UUID_RE.test(droidSessionId)) return undefined;
@@ -157,6 +175,7 @@ export function scanSessionFile(path: string, options?: { includeEmpty?: boolean
       const settingsStat = statSync(settingsPath);
       if (settingsStat.mtimeMs > mtimeMs) mtimeMs = settingsStat.mtimeMs;
       const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as SessionSettingsRecord;
+      if (isBtwForkSettings(settings)) return undefined;
       if (typeof settings.model === "string" && settings.model !== "") modelId = settings.model;
       if (typeof settings.reasoningEffort === "string" && settings.reasoningEffort !== "") {
         reasoningEffort = settings.reasoningEffort;
@@ -224,7 +243,10 @@ export function scanAllDroidSessions(): ScannedSession[] {
   } catch {
     return [];
   }
-  return dirs.flatMap((d) => scanDir(join(root, d))).sort((a, b) => b.updated - a.updated);
+  return dirs
+    .filter(isProjectSessionDir)
+    .flatMap((d) => scanDir(join(root, d)))
+    .sort((a, b) => b.updated - a.updated);
 }
 
 /** Newest mtime across a session directory and its `.jsonl`/`.settings.json` files. */
@@ -253,6 +275,7 @@ export function droidSessionsMtime(directory?: string): number | undefined {
     if (directory !== undefined) return dirFilesMtime(join(root, droidSessionDirName(directory)));
     let newest = statSync(root).mtimeMs;
     for (const name of readdirSync(root)) {
+      if (!isProjectSessionDir(name)) continue;
       const m = dirFilesMtime(join(root, name));
       if (m !== undefined && m > newest) newest = m;
     }
@@ -272,6 +295,7 @@ export function findSessionFile(droidSessionId: string, directory?: string): str
   }
   try {
     for (const d of readdirSync(root)) {
+      if (!isProjectSessionDir(d)) continue;
       const p = join(root, d, file);
       if (existsSync(p)) return p;
     }
