@@ -447,6 +447,78 @@ async function main(): Promise<void> {
     }
 
     // =================================================================
+    section("Workspace FS: find index (cache / TTL / graceful failure)");
+    // =================================================================
+    {
+      mkdirSync(path.join(repo, "deep", "nested"), { recursive: true });
+      writeFileSync(path.join(repo, "deep", "nested", "needle.ts"), "export {}\n");
+      const freshFs = new WorkspaceFs();
+      const nestedData = await freshFs.find(repo, { query: "nested", type: "directory", limit: 10 });
+      ok(
+        "find derives directory entries from file paths",
+        nestedData.some((e) => e.path === "deep/nested" && e.type === "directory"),
+        JSON.stringify(nestedData),
+      );
+
+      let cachedScans = 0;
+      const cachedFs = new WorkspaceFs({
+        findIndexTtlMs: 60_000,
+        rgFiles: async () => {
+          cachedScans++;
+          return ["alpha/one.ts", "alpha/two.ts", "beta/three.ts"];
+        },
+      });
+      const firstFind = await cachedFs.find(repo, { query: "one", type: "file" });
+      const secondFind = await cachedFs.find(repo, { query: "two", type: "file" });
+      ok(
+        "find caches the index across requests",
+        cachedScans === 1 && firstFind.some((e) => e.path === "alpha/one.ts") && secondFind.some((e) => e.path === "alpha/two.ts"),
+        `scans=${cachedScans}`,
+      );
+      const limited = await cachedFs.find(repo, { query: "", limit: 2 });
+      ok("find honours the limit", limited.length === 2, JSON.stringify(limited));
+
+      const failingFs = new WorkspaceFs({
+        rgFiles: async () => {
+          throw new Error("simulated rg timeout");
+        },
+      });
+      const failedFind = await failingFs.find(repo, { query: "anything" });
+      ok("find degrades to an empty list when the scan fails", Array.isArray(failedFind) && failedFind.length === 0, JSON.stringify(failedFind));
+
+      let expiringScans = 0;
+      const expiringFs = new WorkspaceFs({
+        findIndexTtlMs: 0,
+        rgFiles: async () => {
+          expiringScans++;
+          return ["gamma/file.ts"];
+        },
+      });
+      await expiringFs.find(repo, { query: "gamma" });
+      await expiringFs.find(repo, { query: "gamma" });
+      ok("find rescans after the index TTL expires", expiringScans === 2, `scans=${expiringScans}`);
+
+      let recoveredScans = 0;
+      const flakyFs = new WorkspaceFs({
+        findIndexTtlMs: 0,
+        rgFiles: async () => {
+          recoveredScans++;
+          if (recoveredScans === 1) throw new Error("simulated failure");
+          return ["delta/kept.ts"];
+        },
+      });
+      const beforeFailure = await flakyFs.find(repo, { query: "delta" });
+      const afterFailure = await flakyFs.find(repo, { query: "delta" });
+      ok(
+        "find keeps working after a failed rescan",
+        beforeFailure.length === 0 && afterFailure.some((e) => e.path === "delta/kept.ts"),
+        JSON.stringify({ beforeFailure, afterFailure }),
+      );
+
+      rmSync(path.join(repo, "deep"), { recursive: true, force: true });
+    }
+
+    // =================================================================
     section("Workspace FS: watch / unwatch SSE events");
     // =================================================================
     {

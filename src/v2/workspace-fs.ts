@@ -60,6 +60,10 @@ export interface WorkspaceFsOptions {
   /** Debounce for watch events in ms (default 80). */
   debounceMs?: number | undefined;
   emitV2Event?: ((directory: string, event: V2Envelope) => void) | undefined;
+  /** How long a `find()` path index stays fresh before it is rescanned (default 10000). */
+  findIndexTtlMs?: number | undefined;
+  /** Test hook: overrides how `find()` lists the files under a root. */
+  rgFiles?: ((root: string) => Promise<string[] | undefined>) | undefined;
 }
 
 export interface ResolvedPath {
@@ -110,6 +114,14 @@ interface WatcherState {
   pending: Map<string, string>;
   known: Set<string>;
   closed: boolean;
+}
+
+/** Cached path index backing `find()`: files from ripgrep, directories as their prefixes. */
+interface FindIndexState {
+  files: string[];
+  dirs: string[];
+  builtAt: number;
+  refreshing: Promise<void> | undefined;
 }
 
 function lstatOrNull(p: string): Stats | undefined {
@@ -354,8 +366,16 @@ function fuzzyScore(entryPath: string, query: string): number | undefined {
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 
-function walkEntries(root: string, base: string, opts: { wantFiles: boolean; wantDirs: boolean; skipIgnored: boolean }): V2FileEntry[] {
+/** Upper bound for one `find()` index scan, mirroring the official home-directory cap. */
+const FIND_INDEX_MAX_ENTRIES = 100_000;
+
+function walkEntries(
+  root: string,
+  base: string,
+  opts: { wantFiles: boolean; wantDirs: boolean; skipIgnored: boolean; maxEntries?: number },
+): V2FileEntry[] {
   const out: V2FileEntry[] = [];
+  const maxEntries = opts.maxEntries ?? Number.POSITIVE_INFINITY;
   const stack: Array<{ abs: string; rel: string }> = [{ abs: root, rel: base }];
   const visited = new Set<string>([root]);
   while (stack.length > 0) {
@@ -404,6 +424,7 @@ function walkEntries(root: string, base: string, opts: { wantFiles: boolean; wan
       } else if (isFile && opts.wantFiles) {
         out.push({ path: rel, type: "file" });
       }
+      if (out.length >= maxEntries) return out;
     }
   }
   return out;
@@ -413,10 +434,15 @@ export class WorkspaceFs {
   private readonly emit: ((directory: string, event: V2Envelope) => void) | undefined;
   private readonly debounceMs: number;
   private readonly watchers = new Map<string, WatcherState>();
+  private readonly findIndexTtlMs: number;
+  private readonly rgFilesOverride: ((root: string) => Promise<string[] | undefined>) | undefined;
+  private readonly findIndexes = new Map<string, FindIndexState>();
 
   constructor(opts: WorkspaceFsOptions = {}) {
     this.emit = opts.emitV2Event;
     this.debounceMs = Math.max(10, opts.debounceMs ?? 80);
+    this.findIndexTtlMs = Math.max(0, opts.findIndexTtlMs ?? 10_000);
+    this.rgFilesOverride = opts.rgFiles;
   }
 
   list(directory: string, inputPath?: string): V2FileEntry[] {
@@ -453,28 +479,11 @@ export class WorkspaceFs {
     const wantFiles = opts.type === undefined || opts.type === "file";
     const wantDirs = opts.type === undefined || opts.type === "directory";
     const limit = Math.max(1, Math.min(1000, Math.floor(opts.limit ?? 100)));
-    let candidates: V2FileEntry[] = [];
 
-    if (wantFiles) {
-      const rgFiles = await this.rgFiles(resolved.root);
-      if (rgFiles !== undefined) {
-        candidates.push(...rgFiles.map((p): V2FileEntry => ({ path: p, type: "file" })));
-      } else {
-        candidates.push(...walkEntries(resolved.root, "", { wantFiles: true, wantDirs: false, skipIgnored: true }));
-      }
-    }
-    if (wantDirs) {
-      candidates.push(...walkEntries(resolved.root, "", { wantFiles: false, wantDirs: true, skipIgnored: true }));
-    }
-    if (wantFiles && wantDirs) {
-      const seen = new Set<string>();
-      candidates = candidates.filter((e) => {
-        const key = `${e.type}:${e.path}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-    }
+    const index = await this.findIndex(resolved.root);
+    const candidates: V2FileEntry[] = [];
+    if (wantFiles) for (const p of index.files) candidates.push({ path: p, type: "file" });
+    if (wantDirs) for (const p of index.dirs) candidates.push({ path: p, type: "directory" });
 
     const scored: Array<{ entry: V2FileEntry; score: number }> = [];
     for (const entry of candidates) {
@@ -486,6 +495,59 @@ export class WorkspaceFs {
     return scored.slice(0, limit).map((s) => s.entry);
   }
 
+  /**
+   * Returns the cached path index for a workspace root, rescanning at most once
+   * per TTL. A failed scan keeps the previous index (or an empty one) instead of
+   * failing the request: `find()` is best effort, like the official server.
+   */
+  private async findIndex(root: string): Promise<FindIndexState> {
+    const existing = this.findIndexes.get(root);
+    if (existing !== undefined) {
+      if (existing.refreshing !== undefined) {
+        await existing.refreshing;
+        return existing;
+      }
+      if (Date.now() - existing.builtAt < this.findIndexTtlMs) return existing;
+    }
+    const state: FindIndexState = existing ?? { files: [], dirs: [], builtAt: Number.NEGATIVE_INFINITY, refreshing: undefined };
+    state.refreshing = this.scanFindIndex(root)
+      .then((next) => {
+        state.files = next.files;
+        state.dirs = next.dirs;
+      })
+      .catch(() => {
+        // Keep whatever the previous scan produced; never turn a scan problem
+        // into a 500 for the caller.
+      })
+      .finally(() => {
+        state.builtAt = Date.now();
+        state.refreshing = undefined;
+      });
+    this.findIndexes.set(root, state);
+    await state.refreshing;
+    return state;
+  }
+
+  private async scanFindIndex(root: string): Promise<{ files: string[]; dirs: string[] }> {
+    let files = this.rgFilesOverride !== undefined ? await this.rgFilesOverride(root) : await this.rgFiles(root);
+    if (files === undefined) {
+      // `rg` could not run at all: bounded synchronous walk as the last resort.
+      files = walkEntries(root, "", {
+        wantFiles: true,
+        wantDirs: false,
+        skipIgnored: true,
+        maxEntries: FIND_INDEX_MAX_ENTRIES,
+      }).map((e) => e.path);
+    }
+    files = files.slice(0, FIND_INDEX_MAX_ENTRIES);
+    const dirs = new Set<string>();
+    for (const file of files) {
+      const parts = file.split("/");
+      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+    }
+    return { files, dirs: [...dirs] };
+  }
+
   private async rgFiles(root: string): Promise<string[] | undefined> {
     try {
       const { stdout } = await execFileAsync(
@@ -493,15 +555,18 @@ export class WorkspaceFs {
         ["--files", "--hidden", "--glob", "!.git", "--glob", "!.git/**", "--glob", "!node_modules", "--glob", "!node_modules/**"],
         { cwd: root, maxBuffer: 16 * 1024 * 1024, timeout: 8000 },
       );
-      const files = stdout
+      return stdout
         .split(/\r?\n/)
         .map((line) => normalizeRelFile(line))
         .filter((line): line is string => line !== undefined);
-      return files;
-    } catch {
-      // `rg` may be missing (or no files matched, exit code 1). Fall back to
-      // recursive traversal when the binary could not be executed.
-      return undefined;
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      // No matches is an empty result, not a failure.
+      if (code === 1) return [];
+      // `rg` may be missing: the caller falls back to a bounded walk.
+      if (code === "ENOENT") return undefined;
+      // Timeout / buffer overflow / other: rethrow so the cached index survives.
+      throw err;
     }
   }
 
