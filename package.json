@@ -20,7 +20,8 @@
     "plugin-smoke": "tsx contrib/plugin-smoke.ts",
     "subagent-smoke": "tsx contrib/subagent-smoke.ts",
     "fork-smoke": "tsx contrib/fork-smoke.ts",
-    "steer-smoke": "tsx contrib/steer-smoke.ts"
+    "steer-smoke": "tsx contrib/steer-smoke.ts",
+    "v26-contract": "tsx contrib/v26-contract.ts"
   },
   "engines": {
     "node": ">=22"
@@ -28,14 +29,20 @@
   "devDependencies": {
     "@opencode-ai/sdk": "^1.18.31",
     "@types/node": "^26.6.2",
+    "@types/ws": "^8.18.2",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "tsx": "^4.23.14",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "@factory/droid-sdk": "^0.12.0",
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.4",
     "zod": "^3.25.76"
   },
   "allowScripts": {
-    "esbuild@0.28.2": true
+    "esbuild@0.28.2": true,
+    "node-pty@1.1.0": true
   }
 }

@@ -84,6 +84,34 @@ export interface SessionRegistryEntry {
   droidSessionId: string;
   directory: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Client-supplied session ids (POST /api/session `id`) that must keep
+   * resolving to this session across adapter restarts. The in-memory alias
+   * map dies with the process; Droid sessions survive it, so the mapping is
+   * persisted here.
+   */
+  aliases?: string[];
+  /** Public id this session reports as (the client-requested V2 id). */
+  publicId?: string;
+  /**
+   * Messages accepted with `resume:false`: recorded in the session history but
+   * not yet handed to Droid. They survive an adapter restart and are delivered
+   * on the next run, exactly once.
+   */
+  pending?: PersistedPendingDelivery[];
+}
+
+/** JSON-safe shape of a pending delivery kept in the registry. */
+export interface PersistedPendingDelivery {
+  id: string;
+  text: string;
+  delivery: "steer" | "queue";
+  images?: unknown[];
+  files?: unknown[];
+  note?: string;
+  model?: { providerID: string; modelID: string };
+  variant?: string;
+  agent?: string;
 }
 
 const HEAD_BYTES = 16 * 1024;
@@ -321,6 +349,23 @@ export function readLastCallUsage(sessionFile: string): LastCallUsage | undefine
   }
 }
 
+/**
+ * Thinking tokens Droid has recorded for the session so far. The per-call usage
+ * has no such field; only the session aggregate (`tokenUsage.thinkingTokens`)
+ * carries it, which is what live streaming attributes as a delta.
+ */
+export function readThinkingUsage(sessionFile: string): number | undefined {
+  try {
+    const settings = JSON.parse(readFileSync(sessionFile.replace(/\.jsonl$/, ".settings.json"), "utf8")) as {
+      tokenUsage?: { thinkingTokens?: unknown };
+    };
+    const value = settings.tokenUsage?.thinkingTokens;
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Droid's `lastCallTokenUsage` object to our shape; all-zero means no call has completed yet. */
 export function lastCallUsage(raw: unknown): LastCallUsage | undefined {
   if (raw === null || typeof raw !== "object") return undefined;
@@ -379,11 +424,14 @@ export class SessionStore {
     try {
       const raw = JSON.parse(readFileSync(this.file, "utf8")) as Record<string, SessionRegistryEntry>;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.droidSessionId === "string" && typeof v.directory === "string" && v.metadata !== undefined) {
+        if (v && typeof v.droidSessionId === "string" && typeof v.directory === "string" && this.hasIdData(v)) {
           this.entries.set(k, {
             droidSessionId: v.droidSessionId,
             directory: v.directory,
-            metadata: v.metadata,
+            ...(v.metadata !== undefined ? { metadata: v.metadata } : {}),
+            ...(Array.isArray(v.aliases) ? { aliases: v.aliases.filter((a) => typeof a === "string" && a !== "") } : {}),
+            ...(typeof v.publicId === "string" && v.publicId !== "" ? { publicId: v.publicId } : {}),
+            ...(Array.isArray(v.pending) ? { pending: v.pending } : {}),
           });
         }
       }
@@ -391,6 +439,15 @@ export class SessionStore {
       /* missing or corrupt: start empty */
     }
     return this.entries;
+  }
+
+  private hasIdData(v: SessionRegistryEntry): boolean {
+    return (
+      v.metadata !== undefined ||
+      (Array.isArray(v.aliases) && v.aliases.some((a) => a !== "")) ||
+      (typeof v.publicId === "string" && v.publicId !== "") ||
+      (Array.isArray(v.pending) && v.pending.length > 0)
+    );
   }
 
   private persist(): void {
@@ -409,20 +466,86 @@ export class SessionStore {
   }
 
   set(ocSessionId: string, entry: SessionRegistryEntry): void {
-    if (entry.metadata === undefined || Object.keys(entry.metadata).length === 0) {
+    const prev = this.load().get(ocSessionId);
+    const aliases = entry.aliases ?? prev?.aliases;
+    const publicId = entry.publicId ?? prev?.publicId;
+    const pending = entry.pending ?? prev?.pending;
+    const hasMetadata = entry.metadata !== undefined && Object.keys(entry.metadata).length > 0;
+    if (!hasMetadata && (aliases === undefined || aliases.length === 0) && publicId === undefined && (pending === undefined || pending.length === 0)) {
       this.remove(ocSessionId);
       return;
     }
     this.load().set(ocSessionId, {
       droidSessionId: entry.droidSessionId,
       directory: entry.directory,
-      metadata: entry.metadata,
+      ...(entry.metadata !== undefined && Object.keys(entry.metadata).length > 0 ? { metadata: entry.metadata } : {}),
+      ...(aliases !== undefined && aliases.length > 0 ? { aliases } : {}),
+      ...(publicId !== undefined && publicId !== "" ? { publicId } : {}),
+      ...(pending !== undefined && pending.length > 0 ? { pending } : {}),
     });
     this.persist();
   }
 
+  /** Messages accepted with `resume:false` and not yet handed to Droid. */
+  getPending(ocSessionId: string): PersistedPendingDelivery[] {
+    return [...(this.load().get(ocSessionId)?.pending ?? [])];
+  }
+
+  /** Replace the pending list; an empty list drops the field from the entry. */
+  setPending(
+    ocSessionId: string,
+    base: { droidSessionId: string; directory: string },
+    pending: PersistedPendingDelivery[],
+  ): void {
+    const prev = this.load().get(ocSessionId);
+    this.set(ocSessionId, {
+      droidSessionId: prev?.droidSessionId ?? base.droidSessionId,
+      directory: prev?.directory ?? base.directory,
+      ...(prev?.metadata !== undefined ? { metadata: prev.metadata } : {}),
+      ...(prev?.aliases !== undefined ? { aliases: prev.aliases } : {}),
+      ...(prev?.publicId !== undefined ? { publicId: prev.publicId } : {}),
+      pending,
+    });
+  }
+
   remove(ocSessionId: string): void {
-    if (this.load().delete(ocSessionId)) this.persist();
+    this.load().delete(ocSessionId);
+    this.persist();
+  }
+
+  /**
+   * Remember that `alias` (a client-supplied session id) refers to `ocSessionId`,
+   * durably, so it still resolves after an adapter restart. The first alias also
+   * becomes the session's public id when none was recorded yet.
+   */
+  rememberAlias(ocSessionId: string, alias: string): void {
+    if (alias === "" || alias === ocSessionId) return;
+    const prev = this.load().get(ocSessionId);
+    const aliases = new Set([...(prev?.aliases ?? []), alias]);
+    this.load().set(ocSessionId, {
+      droidSessionId: prev?.droidSessionId ?? "",
+      directory: prev?.directory ?? "",
+      ...(prev?.metadata !== undefined ? { metadata: prev.metadata } : {}),
+      aliases: [...aliases],
+      ...(prev?.publicId !== undefined ? { publicId: prev.publicId } : { publicId: alias }),
+    });
+    this.persist();
+  }
+
+  /** Reverse lookup: which stored session id does `alias` refer to? */
+  resolveAlias(alias: string): string | undefined {
+    if (alias === "") return undefined;
+    const entries = this.load();
+    if (entries.has(alias)) return alias;
+    for (const [id, e] of entries) {
+      if (e.publicId === alias || e.aliases?.includes(alias)) return id;
+    }
+    return undefined;
+  }
+
+  /** The public id this session reports as (client-requested id), if recorded. */
+  getPublicId(ocSessionId: string): string | undefined {
+    return this.load().get(ocSessionId)?.publicId;
   }
 
   directories(): string[] {

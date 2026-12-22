@@ -421,7 +421,7 @@ export function compactionMessages(o: CompactionMessageOptions): { user: OCMessa
 }
 
 /** Text of the newest `compaction_state` record in a Droid session file. */
-export function latestCompactionSummary(path: string): { id: string; text: string } | undefined {
+export function latestCompactionSummary(path: string): { id: string; text: string; tokens?: number } | undefined {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
@@ -434,7 +434,16 @@ export function latestCompactionSummary(path: string): { id: string; text: strin
     if (!line.includes('"compaction_state"')) continue;
     try {
       const e = JSON.parse(line) as FileEntry;
-      if (e.type === "compaction_state" && typeof e.id === "string") return { id: e.id, text: typeof e.summaryText === "string" ? e.summaryText : "" };
+      if (e.type === "compaction_state" && typeof e.id === "string") {
+        return {
+          id: e.id,
+          text: typeof e.summaryText === "string" ? e.summaryText : "",
+          // Droid's own token count of the summary it wrote.
+          ...(typeof e.summaryTokens === "number" && Number.isFinite(e.summaryTokens) && e.summaryTokens > 0
+            ? { tokens: e.summaryTokens }
+            : {}),
+        };
+      }
     } catch {
       /* torn trailing write */
     }
@@ -447,11 +456,19 @@ interface FileEntry {
   id?: string;
   timestamp?: string;
   summaryText?: string;
+  summaryTokens?: number;
   message?: {
     role?: string;
     content?: Array<Json> | string;
     modelId?: string;
+    /** Droid's own runtime notice (e.g. a model switch), not something the user typed. */
+    systemNotice?: boolean;
+    visibility?: string;
   };
+  /** `agent_turn_figures` / `agent_turn_outcome` records. */
+  turnId?: string;
+  figures?: { tokenUsage?: { thinkingTokens?: number } };
+  answerMessageId?: string;
 }
 
 function entryTime(e: FileEntry): number {
@@ -525,6 +542,11 @@ export function parseDroidSessionFile(
   let lastUserId = "";
   let current: { info: OCAssistantMessage; parts: OCPart[] } | undefined;
   let model = fallbackModel;
+  /** Reasoning tokens Droid recorded per turn, and the answer message each turn ended with. */
+  const turnThinking = new Map<string, number>();
+  const turnAnswer = new Map<string, string>();
+  /** Raw JSONL message id → the OC message record it was merged into. */
+  const rawToOc = new Map<string, string>();
 
   for (const line of raw.split("\n")) {
     if (line === "") continue;
@@ -560,6 +582,15 @@ export function parseDroidSessionFile(
       current = undefined;
       continue;
     }
+    if (e.type === "agent_turn_figures" && typeof e.turnId === "string") {
+      const thinking = e.figures?.tokenUsage?.thinkingTokens;
+      if (typeof thinking === "number" && Number.isFinite(thinking)) turnThinking.set(e.turnId, thinking);
+      continue;
+    }
+    if (e.type === "agent_turn_outcome" && typeof e.turnId === "string" && typeof e.answerMessageId === "string") {
+      turnAnswer.set(e.turnId, e.answerMessageId);
+      continue;
+    }
     if (e.type !== "message" || e.message === undefined || typeof e.id !== "string") continue;
     const m = e.message;
     const when = entryTime(e);
@@ -578,8 +609,9 @@ export function parseDroidSessionFile(
             : { status: "completed", input: part.state.input, output: text, title: part.state.status === "running" ? (part.state.title ?? part.tool) : part.tool, metadata: toolMetadata(part.tool, text), time: { start, end: when } };
       }
       if (blocks.some((b) => b.type === "tool_result")) continue;
-      // injected context and Droid's own notices (e.g. "history has been compacted"), not something the user typed
-      if (e.id.startsWith("context-") || e.id.startsWith("__internal__")) continue;
+      // injected context and Droid's own notices (e.g. "history has been compacted"),
+      // not something the user typed
+      if (e.id.startsWith("context-") || e.id.startsWith("__internal__") || m.systemNotice === true) continue;
       // Droid adds its own <system-reminder> blocks (e.g. local paths of attached images) next to what the user typed.
       const typed = parseAttachmentNote(
         blocks
@@ -631,6 +663,7 @@ export function parseDroidSessionFile(
       out.push(current);
     }
     current.info.time.completed = when;
+    if (typeof e.id === "string") rawToOc.set(e.id, current.info.id);
     blocks.forEach((b, i) => {
       const partId = `prt_${safeId(e.id as string)}_${i}`;
       const base = { id: partId, sessionID, messageID: current!.info.id };
@@ -674,6 +707,18 @@ export function parseDroidSessionFile(
   for (const part of toolParts.values()) {
     if (part.state.status !== "running") continue;
     part.state = { status: "error", input: part.state.input, error: "no result was recorded for this call", time: { start: part.state.time.start, end: part.state.time.start } };
+  }
+  // Droid records thinking tokens per turn (`agent_turn_figures`), not per call.
+  // Attribute them to the assistant message record that answered the turn so the
+  // number survives a restart and matches the live delta attribution.
+  for (const [turnId, thinking] of turnThinking) {
+    const answer = turnAnswer.get(turnId);
+    if (answer === undefined || thinking <= 0) continue;
+    const ocId = rawToOc.get(answer);
+    const target = ocId === undefined ? undefined : out.find((o) => o.info.id === ocId);
+    if (target !== undefined && target.info.role === "assistant") {
+      target.info.tokens.reasoning = Math.max(target.info.tokens.reasoning, thinking);
+    }
   }
   return out;
 }

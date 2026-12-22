@@ -182,6 +182,19 @@ export type OCEvent =
   | { type: "question.replied"; properties: { sessionID: string; requestID: string; answers: string[][] } }
   | { type: "question.rejected"; properties: { sessionID: string; requestID: string } }
   /**
+   * Compaction lifecycle (V2 SSE §2.3): auto compaction announces its start
+   * (manual ones are announced by the route that triggered them) and any
+   * failure is reported instead of leaving the client's card spinning.
+   */
+  | { type: "session.compaction.started"; properties: { sessionID: string; reason: "auto" | "manual"; inputID?: string } }
+  | { type: "session.compaction.failed"; properties: { sessionID: string; reason: "auto" | "manual"; error: { message: string } } }
+  /**
+   * A running turn was interrupted (POST /abort or shutdown). The translator
+   * maps it to `session.execution.interrupted`, so the following `session.idle`
+   * finalises the execution instead of reporting success.
+   */
+  | { type: "session.aborted"; properties: { sessionID: string; reason?: "user" | "shutdown" | "superseded" | "inactivity" } }
+  /**
    * The model Droid is actually running changed — either the UI asked for it or Droid
    * changed it on its own side. v2.ts maps this to `session.model.selected`,
    * the only channel OpenChamber has for learning the truth from the server;

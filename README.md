@@ -30,6 +30,28 @@ OPENCHAMBER_DATA_DIR=~/.config/openchamber-droid openchamber --port 3901
 
 `bin/opencode-droid` 优先运行编译好的 `dist/cli.js`(启动更快);没有 `dist/`,或 `src/` 里有比它更新的文件时,自动改用 `tsx` 跑源码,所以 `git pull` 后不重新编译也不会跑到旧代码。
 
+## Rune Desktop 2.6.6 一键启动
+
+当前仓库附带解包后的 Rune 时，Linux 可直接运行：
+
+```bash
+npm run build
+bin/launch-opencode-rune-droid.sh
+```
+
+脚本会启动适配器、生成随机 Basic Auth 密码并等待 `/api/info` 就绪，再用独立 profile 启动 Rune；Rune 退出后自动停止适配器，不会打印或保存该临时密码。默认使用当前目录作为工作区、`127.0.0.1:4096` 作为服务地址。
+
+```bash
+# 指定工作区、端口或 Rune 可执行文件
+OCDROID_DIRECTORY=/path/to/project OCDROID_PORT=4100 \
+RUNE_APP=/path/to/AppRun bin/launch-opencode-rune-droid.sh
+
+# 查看全部环境变量开关
+bin/launch-opencode-rune-droid.sh --help
+```
+
+该脚本面向 Linux 的 `squashfs-root/AppRun`，不会让 AppImage/AppRun 在 Windows 上变得可执行；Windows 及 Niubash 兼容需单独评估。
+
 ## 用量面板补丁(可选)
 
 OpenChamber 自带的用量面板不认识 Factory。`contrib/quota-patch/` 给 OpenChamber 1.24.2 加一个 `factory` provider,显示 Droid 的 5h / weekly / monthly 配额(数据来自 Factory 的 billing 接口,它不是公开文档化的接口,可能会变)。不打补丁适配器照常工作,只是没有这个面板。

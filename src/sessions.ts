@@ -33,9 +33,11 @@ import {
   scanDroidSessions,
   lastCallUsage,
   readLastCallUsage,
+  readThinkingUsage,
   scanSessionFile,
   SessionStore,
   type LastCallUsage,
+  type PersistedPendingDelivery,
   type ScannedSession,
 } from "./session-store.js";
 import type {
@@ -147,6 +149,37 @@ function usageToTokens(u: LastCallUsage): OCAssistantMessage["tokens"] {
   return { input: u.input, output: u.output, reasoning: 0, cache: { read: u.cacheRead, write: 0 } };
 }
 
+/** Registry JSON → pending deliveries (survive an adapter restart). */
+function pendingFromStore(list: PersistedPendingDelivery[]): PendingDelivery[] {
+  return list.map((p) => ({
+    id: p.id,
+    text: p.text,
+    delivery: p.delivery === "queue" ? "queue" : "steer",
+    media: {
+      images: (p.images ?? []) as PreparedAttachments["images"],
+      files: (p.files ?? []) as PreparedAttachments["files"],
+      note: typeof p.note === "string" ? p.note : "",
+    },
+    ...(p.model !== undefined ? { model: { providerID: p.model.providerID, modelID: p.model.modelID } } : {}),
+    ...(p.variant !== undefined ? { variant: p.variant } : {}),
+    ...(p.agent !== undefined ? { agent: p.agent } : {}),
+  }));
+}
+
+function pendingToStore(list: PendingDelivery[]): PersistedPendingDelivery[] {
+  return list.map((p) => ({
+    id: p.id,
+    text: p.text,
+    delivery: p.delivery,
+    images: p.media.images,
+    files: p.media.files,
+    ...(p.media.note !== "" ? { note: p.media.note } : {}),
+    ...(p.model !== undefined ? { model: { providerID: p.model.providerID, modelID: p.model.modelID } } : {}),
+    ...(p.variant !== undefined ? { variant: p.variant } : {}),
+    ...(p.agent !== undefined ? { agent: p.agent } : {}),
+  }));
+}
+
 const DEFAULT_PROMPT_APPEND =
   "Reply in the language the user writes in, and use it for every question and option you pass to AskUser and for any plan you submit with ExitSpecMode. " +
   "When the user writes Chinese, write Chinese.";
@@ -244,7 +277,22 @@ export interface ManagedSession {
   /** Droid summary ids already shown, so a late notification does not add a second card. */
   compactedIds?: Set<string>;
   /** Messages sent while a turn ran, queued inside Droid until it picks them up. */
-  steered?: Array<{ text: string; id: string }> | undefined;
+  steered?: Array<{ text: string; id: string; media?: PreparedAttachments }> | undefined;
+  /** Messages accepted with `resume:false`, not yet handed to Droid. */
+  pendingDeliveries?: PendingDelivery[] | undefined;
+  /** Aggregate thinking tokens already attributed from Droid's running totals. */
+  reasoningSeen?: number;
+}
+
+/** A prompt accepted without starting the agent; delivered on the next run. */
+export interface PendingDelivery {
+  id: string;
+  text: string;
+  delivery: "steer" | "queue";
+  media: PreparedAttachments;
+  model?: OCModelRef;
+  variant?: string;
+  agent?: string;
 }
 
 type EventSink = (directory: string, event: OCEvent) => void;
@@ -271,6 +319,100 @@ export class SessionManager {
     private defaultDirectory?: string,
   ) {
     this.store = store ?? new SessionStore();
+  }
+
+  /**
+   * Replace the event sink after construction. AdapterServer installs its own
+   * SessionManager with `broadcast`; an externally supplied one (tests) points
+   * its sink at the server here.
+   */
+  setSink(sink: EventSink): void {
+    this.emit = sink;
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 2 hooks (agent selection, steer queue)
+  // ------------------------------------------------------------------
+
+  /** POST /api/session/{id}/agent: record the UI's agent and mirror spec mode. */
+  async setAgent(sessionId: string, agent: string): Promise<void> {
+    const s = this.get(sessionId);
+    if (s === undefined) throw new Error(`unknown session: ${sessionId}`);
+    s.agentMode = agent;
+    if (s.droid !== undefined) {
+      // Spec mode only matters on a live session; a prompt applies it for
+      // dormant ones (sessions.prompt → applyAgentMode).
+      await this.applyAgentMode(s, s.droid, agent).catch(() => undefined);
+    }
+  }
+
+  /** The agent the UI last selected for the session (undefined = default). */
+  getSessionAgent(sessionId: string): string | undefined {
+    return this.get(sessionId)?.agentMode;
+  }
+
+  /** Messages Droid actually queued for the running turn (`steered` state). */
+  steeredItems(sessionId: string): Array<{ id: string; text: string }> {
+    const s = this.get(sessionId);
+    return s?.steered !== undefined ? [...s.steered] : [];
+  }
+
+  /** Remove a queued steer entry before Droid picked it up. */
+  cancelSteer(sessionId: string, messageID: string): boolean {
+    const s = this.get(sessionId);
+    if (s?.steered === undefined) return false;
+    const at = s.steered.findIndex((entry) => entry.id === messageID);
+    if (at < 0) return false;
+    s.steered.splice(at, 1);
+    return true;
+  }
+
+  /** Prompts accepted with `resume:false`, still waiting to reach Droid. */
+  pendingDeliveries(sessionId: string): Array<{ id: string; text: string; delivery: "steer" | "queue" }> {
+    const s = this.get(sessionId);
+    return (s?.pendingDeliveries ?? []).map((p) => ({ id: p.id, text: p.text, delivery: p.delivery }));
+  }
+
+  /** The client cancelled a pending prompt before it reached Droid. */
+  cancelPendingDelivery(sessionId: string, messageID: string): boolean {
+    const s = this.get(sessionId);
+    const at = s?.pendingDeliveries?.findIndex((p) => p.id === messageID) ?? -1;
+    if (s === undefined || at < 0) return false;
+    s.pendingDeliveries!.splice(at, 1);
+    this.persistPending(s);
+    return true;
+  }
+
+  private persistPending(s: ManagedSession): void {
+    this.store.setPending(s.info.id, { droidSessionId: s.droidSessionId, directory: s.info.directory }, pendingToStore(s.pendingDeliveries ?? []));
+  }
+
+  /**
+   * Hand `resume:false` messages to Droid when the session finally runs. Each
+   * goes through queueMessage exactly once; failures stay pending for the next
+   * attempt, so a message is never silently dropped.
+   */
+  private async flushPending(s: ManagedSession, droid: DroidSession): Promise<void> {
+    const pending = s.pendingDeliveries ?? [];
+    if (pending.length === 0) return;
+    s.pendingDeliveries = [];
+    for (const entry of pending) {
+      try {
+        if (entry.model !== undefined) await this.setModel(s.info.id, entry.model, entry.variant).catch(() => undefined);
+        if (entry.agent !== undefined && entry.agent !== "") await this.applyAgentMode(s, droid, entry.agent).catch(() => undefined);
+        const hasMedia = entry.media.images.length > 0 || entry.media.files.length > 0;
+        const body = entry.text.trim() === "" && hasMedia ? "See the attached file." : entry.text;
+        await droid.queueMessage(body, {
+          ...(entry.media.images.length > 0 ? { images: entry.media.images } : {}),
+          ...(entry.media.files.length > 0 ? { files: entry.media.files } : {}),
+          queuePlacement: QueuePlacement.EndOfTurn,
+        });
+        (s.steered ??= []).push({ text: body, id: entry.id, media: entry.media });
+      } catch {
+        (s.pendingDeliveries ??= []).unshift(entry);
+      }
+    }
+    this.persistPending(s);
   }
 
   // ------------------------------------------------------------------
@@ -338,6 +480,7 @@ export class SessionManager {
       questions: new Map(),
       dormant: false,
       turnDone: undefined,
+      reasoningSeen: 0,
     };
     holder.s = managed;
     await this.configure(droid);
@@ -395,12 +538,30 @@ export class SessionManager {
         return;
       }
       if (inner?.type !== "session_token_usage_changed") return;
+      // The stream's aggregate `tokenUsage` carries thinking tokens, while
+      // `lastCallTokenUsage` does not (droid-sdk 0.12 strips every field except
+      // input/cacheRead/output). Attribute the aggregate delta to the running
+      // turn so tokens.reasoning is real upstream data, never a character count.
+      const aggregateRaw = inner.tokenUsage;
+      const aggregate =
+        aggregateRaw !== null && typeof aggregateRaw === "object"
+          ? (aggregateRaw as Record<string, unknown>).thinkingTokens
+          : undefined;
+      if (typeof aggregate === "number" && Number.isFinite(aggregate)) {
+        const seen = s.reasoningSeen ?? 0;
+        if (aggregate > seen && s.turn !== undefined) {
+          s.turn.message.tokens.reasoning += aggregate - seen;
+          this.emit(s.info.directory, { type: "message.updated", properties: { info: s.turn.message } });
+        }
+        s.reasoningSeen = Math.max(seen, aggregate);
+      }
       const turn = s.turn;
       const usage = lastCallUsage(inner.lastCallTokenUsage);
       if (turn === undefined || usage === undefined) return;
       const before = turn.message.tokens;
       if (before.input === usage.input && before.output === usage.output && before.cache.read === usage.cacheRead) return;
-      turn.message.tokens = usageToTokens(usage);
+      // Keep the reasoning just attributed: this object only knows the last call.
+      turn.message.tokens = { ...usageToTokens(usage), reasoning: before.reasoning };
       this.emit(s.info.directory, { type: "message.updated", properties: { info: turn.message } });
     });
   }
@@ -538,6 +699,10 @@ export class SessionManager {
     s.droid = droid;
     s.dormant = false;
     this.ensureMessages(s);
+    // A resumed session already has thinking tokens in its running totals; seed
+    // the baseline so the next turn is not credited with all of history.
+    const sessionFile = findSessionFile(s.droidSessionId, s.info.directory);
+    s.reasoningSeen = sessionFile === undefined ? 0 : (readThinkingUsage(sessionFile) ?? 0);
     this.applyModel(s, droid.settings.modelId);
     this.backfillContextLimit(droid, droid.settings.modelId);
     return droid;
@@ -648,15 +813,57 @@ export class SessionManager {
     return out;
   }
 
-  async abort(sessionId: string): Promise<boolean> {
+  async abort(sessionId: string, options?: { resume?: boolean }): Promise<boolean> {
     const s = this.get(sessionId);
     if (!s) return false;
-    if (s.droid === undefined) return true; // dormant sessions are idle by definition
+    if (s.droid === undefined) return false; // dormant sessions are idle: nothing to interrupt
+    // SessionInterruptResponse.interrupted: "whether an active execution owned
+    // by this OpenCode process was interrupted" - not just whether a session exists.
+    const active = s.turn !== undefined || s.status.type !== "idle" || s.preparing === true || s.steered !== undefined;
+    // resume=true keeps the pending steer input (and queued messages) for the
+    // run that follows the interrupt; the default drops it.
+    const resume = options?.resume === true;
+    const droid = s.droid;
+    const toResume = resume ? [...(s.steered ?? [])] : [];
     this.cancelPending(s);
-    s.steered = undefined;
+    if (!resume) {
+      s.steered = undefined;
+      s.pendingDeliveries = undefined;
+      this.persistPending(s);
+    }
+    // Tell the SSE translator the execution was interrupted before the idle
+    // that follows, so it finalises as interrupted rather than succeeded.
+    if (s.turn !== undefined || s.status.type !== "idle") {
+      this.emit(s.info.directory, { type: "session.aborted", properties: { sessionID: s.info.id, reason: "user" } });
+    }
     s.turnAbort?.abort();
-    await s.droid.interrupt().catch(() => undefined);
-    return true;
+    await droid.interrupt().catch(() => undefined);
+    if (resume && toResume.length > 0) {
+      // Droid drops its queue when the run is aborted, so the adapter keeps the
+      // replayable copy and hands it back: the steer input continues after the
+      // interrupt instead of silently disappearing.
+      s.steered = undefined;
+      for (const entry of toResume) {
+        try {
+          await droid.queueMessage(entry.text, {
+            ...(entry.media !== undefined && entry.media.images.length > 0 ? { images: entry.media.images } : {}),
+            ...(entry.media !== undefined && entry.media.files.length > 0 ? { files: entry.media.files } : {}),
+            queuePlacement: QueuePlacement.EndOfTurn,
+          });
+          (s.steered ??= []).push(entry);
+        } catch {
+          // Droid refused the replay: keep it parked so the next run delivers it.
+          (s.pendingDeliveries ??= []).unshift({
+            id: entry.id,
+            text: entry.text,
+            delivery: "steer",
+            media: entry.media ?? { images: [], files: [], note: "" },
+          });
+        }
+      }
+      this.persistPending(s);
+    }
+    return active;
   }
 
   async disposeAll(): Promise<void> {
@@ -817,7 +1024,22 @@ export class SessionManager {
       this.emit(s.info.directory, { type: "message.updated", properties: { info: userMsg } });
       for (const p of parts) this.emitPart(s, p);
 
-      if (noReply) return;
+      if (noReply) {
+        // resume:false: keep the message in the inbox without starting the
+        // agent. It is delivered (once) when the session next runs, and
+        // survives an adapter restart through the registry.
+        (s.pendingDeliveries ??= []).push({
+          id: userMsg.id,
+          text: text + media.note,
+          delivery: "steer",
+          media,
+          ...(model !== undefined ? { model } : {}),
+          ...(variant !== undefined ? { variant } : {}),
+          ...(agent !== undefined && agent !== "" ? { agent } : {}),
+        });
+        this.persistPending(s);
+        return;
+      }
       // An interrupted turn needs a moment to wind down; wait for it rather than
       // failing a prompt the user sent right after pressing stop.
       // A compaction in flight also leaves the session busy without a turn.
@@ -829,6 +1051,10 @@ export class SessionManager {
       s.preparing = false;
       s.steered = undefined;
       s.turnDone = this.runTurn(s, droid, text + media.note, userMsg.id, media);
+      // Hand parked `resume:false` messages to the running turn so Droid takes
+      // them in before its next model call (queueing before the turn starts
+      // would make it consume them as the active prompt and error the turn).
+      await this.flushPending(s, droid);
     } catch (err) {
       if (owner) {
         s.preparing = false;
@@ -1024,25 +1250,34 @@ export class SessionManager {
     record.finish = "error";
     record.error = { name: "UnknownError", data: { message } };
     this.emit(s.info.directory, { type: "message.updated", properties: { info: record } });
+    this.emit(s.info.directory, {
+      type: "session.compaction.failed",
+      properties: { sessionID: s.info.id, reason: "manual", error: { message } },
+    });
   }
 
   private async runCompaction(s: ManagedSession, droid: DroidSession): Promise<void> {
     this.setStatus(s, { type: "busy" });
     s.manualCompaction = true;
     const { record, card } = this.openCompaction(s, false);
+    // Announce the start on the V2 stream as well; the route that triggered a
+    // manual compaction emits its own (deduplicated in server.ts), and V1
+    // callers have no other channel for it.
+    this.emit(s.info.directory, { type: "session.compaction.started", properties: { sessionID: s.info.id, reason: "manual" } });
     try {
       await droid.compact();
-      // The next model call will report the real size; until then Droid's estimate
-      // keeps the pre-compaction figure from lingering.
       const stats = await droid.getContextStats().catch(() => undefined);
-      if (stats !== undefined) {
-        if (stats.used > 0) record.tokens = usageToTokens({ input: stats.used, output: 0, cacheRead: 0 });
-        if (Number.isFinite(stats.limit) && stats.limit > 0 && s.model?.modelID) {
-          this.recordContextLimit?.(s.model.modelID, stats.limit);
-        }
-      }
       const file = findSessionFile(s.droidSessionId, s.info.directory);
       const written = file === undefined ? undefined : latestCompactionSummary(file);
+      // Post-compaction size: the daemon's own context stats when it reports
+      // them. Otherwise fall back to the summary's token count Droid recorded
+      // in the compaction record - a lower bound that still keeps the context
+      // ring from incorrectly showing 0. Never reuse the pre-compaction size.
+      const contextTokens = stats !== undefined && stats.used > 0 ? stats.used : (written?.tokens ?? 0);
+      if (contextTokens > 0) record.tokens = usageToTokens({ input: contextTokens, output: 0, cacheRead: 0 });
+      if (stats !== undefined && Number.isFinite(stats.limit) && stats.limit > 0 && s.model?.modelID) {
+        this.recordContextLimit?.(s.model.modelID, stats.limit);
+      }
       if (written !== undefined) (s.compactedIds ??= new Set()).add(written.id);
       this.closeCompaction(s, record, card, written?.text ?? "");
     } catch (err) {
@@ -1084,6 +1319,9 @@ export class SessionManager {
     }
     const { user, record, card } = this.openCompaction(s, true);
     s.autoCompaction = { record, card };
+    // Auto compaction announces its own start on the V2 SSE stream (manual
+    // ones are announced by the route that triggered them, with an inputID).
+    this.emit(s.info.directory, { type: "session.compaction.started", properties: { sessionID: s.info.id, reason: "auto" } });
     if (turn === undefined) return;
     const next = this.newAssistantMessage(s, user.info.id, Math.max(Date.now(), record.time.created + 1));
     const nextRecord: OCMessageWithParts = { info: next, parts: [] };
@@ -1553,7 +1791,10 @@ export class SessionManager {
       // compaction summary last means the recorded call predates it, so leave it empty.
       const last = s.messages.at(-1)?.info;
       const usage = file === undefined ? undefined : readLastCallUsage(file);
-      if (last?.role === "assistant" && last.summary !== true && usage !== undefined) last.tokens = usageToTokens(usage);
+      if (last?.role === "assistant" && last.summary !== true && usage !== undefined) {
+        // Keep the per-turn reasoning the parser restored from history.
+        last.tokens = { ...usageToTokens(usage), reasoning: last.tokens.reasoning };
+      }
     }
     return s.messages;
   }
@@ -1643,6 +1884,7 @@ export class SessionManager {
       dormant: true,
       fileMtimeMs: sc.mtimeMs,
       turnDone: undefined,
+      ...(reg?.pending !== undefined && reg.pending.length > 0 ? { pendingDeliveries: pendingFromStore(reg.pending) } : {}),
     };
     this.sessions.set(ocId, managed);
     return managed;
@@ -1659,11 +1901,33 @@ export class SessionManager {
   }
 
   private persistMeta(s: ManagedSession): void {
+    const prev = this.store.get(s.info.id);
     this.store.set(s.info.id, {
       droidSessionId: s.droidSessionId,
       directory: s.info.directory,
       ...(s.info.metadata !== undefined ? { metadata: s.info.metadata } : {}),
+      ...(prev?.aliases !== undefined ? { aliases: prev.aliases } : {}),
+      ...(prev?.publicId !== undefined ? { publicId: prev.publicId } : {}),
     });
+  }
+
+  /**
+   * Record that a client-supplied session id (`alias`) refers to `ocSessionId`,
+   * durably — the alias survives adapter restarts, so Rune keeps resolving the
+   * ids it stored before the restart.
+   */
+  rememberAlias(ocSessionId: string, alias: string): void {
+    this.store.rememberAlias(ocSessionId, alias);
+  }
+
+  /** Reverse lookup for a client-supplied id recorded via `rememberAlias`. */
+  resolveAlias(alias: string): string | undefined {
+    return this.store.resolveAlias(alias);
+  }
+
+  /** Public id the session reports as (client-requested id), if recorded. */
+  getPublicId(ocSessionId: string): string | undefined {
+    return this.store.getPublicId(ocSessionId);
   }
 
   // ------------------------------------------------------------------

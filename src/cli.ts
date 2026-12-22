@@ -83,10 +83,11 @@ function loadApiKeyAndConfigureSdk(): void {
   }
 }
 
-// OpenChamber probes `<binary> --version`; default advertises the v2 contract
-// and can be overridden via OCDROID_CLI_VERSION (e.g. "1.18.31") if needed.
+// OpenChamber probes `<binary> --version`; the default advertises the opencode
+// version the V2.6 adapter implements (Rune Desktop checks compatibility
+// against it) and can be overridden via OCDROID_CLI_VERSION if needed.
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
-  const ver = process.env.OCDROID_CLI_VERSION?.trim() || "2.0.18";
+  const ver = process.env.OCDROID_CLI_VERSION?.trim() || "2.6.6";
   console.log(`opencode v${ver.replace(/^v/, "")}`);
   process.exit(0);
 }
@@ -109,6 +110,12 @@ if (serveMode) {
 } else {
   console.log(`openchamber-droid-connector listening on ${server.url}`);
   console.log(`default directory: ${directory}`);
+}
+// Never echo the password itself — only that auth is enforced.
+if (process.env.OPENCODE_SERVER_PASSWORD !== undefined && process.env.OPENCODE_SERVER_PASSWORD !== "") {
+  console.log("basic auth: enabled (OPENCODE_SERVER_PASSWORD is set)");
+} else {
+  console.log("basic auth: disabled (set OPENCODE_SERVER_PASSWORD to require it)");
 }
 
 const shutdown = (): void => {

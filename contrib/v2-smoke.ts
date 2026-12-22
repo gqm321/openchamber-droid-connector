@@ -1,10 +1,10 @@
 /**
  * opencode v2 API smoke test — no OpenChamber required.
  *
- * Boots the adapter in-process and drives the v2 surface exactly the way the
- * OpenChamber 2.0.4 web UI does: bootstrap GETs → session create/list/get →
- * prompt over `POST /api/session/:id/prompt` while observing the granular
- * `session.*` SSE events on `/api/event` → assistant reply in the message list.
+ * Boots the adapter in-process and drives the v2.6.6 surface exactly the way
+ * Rune Desktop does: bootstrap GETs → session create/list/get → prompt over
+ * `POST /api/session/:id/prompt` while observing the granular `session.*` SSE
+ * events on `/api/event` → assistant reply in the message list.
  *
  *   npm run v2-smoke
  *
@@ -41,6 +41,7 @@ interface V2Envelope {
   created: number;
   type: string;
   location?: { directory?: string };
+  durable?: { aggregateID: string; seq: number; version: number };
   data: Record<string, unknown>;
 }
 
@@ -53,7 +54,10 @@ class V2Sse {
   constructor(private url: string) {}
 
   async start(): Promise<void> {
-    const res = await fetch(this.url, { signal: this.controller.signal, headers: { Accept: "text/event-stream" } });
+    const auth = process.env.OPENCODE_SERVER_PASSWORD?.trim()
+      ? { Authorization: `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_SERVER_PASSWORD.trim()}`).toString("base64")}` }
+      : {};
+    const res = await fetch(this.url, { signal: this.controller.signal, headers: { Accept: "text/event-stream", ...auth } });
     if (!res.ok || !res.body) throw new Error(`SSE connect failed: ${res.status}`);
     void this.pump(res.body);
   }
@@ -117,7 +121,10 @@ class V2Sse {
 }
 
 async function api<T>(url: string, path: string, init?: RequestInit): Promise<{ status: number; body: T }> {
-  const res = await fetch(`${url}${path}`, init);
+  const auth = process.env.OPENCODE_SERVER_PASSWORD?.trim()
+    ? { Authorization: `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_SERVER_PASSWORD.trim()}`).toString("base64")}` }
+    : {};
+  const res = await fetch(`${url}${path}`, { ...init, headers: { ...auth, ...(init?.headers as Record<string, string> | undefined) } });
   const text = await res.text();
   let body: T;
   try {
@@ -149,12 +156,13 @@ async function main(): Promise<void> {
 
   const sse = new V2Sse(`${url}/api/event`);
   await sse.start();
-  await sse.waitFor("server.connected", () => true, 5_000).catch(() => undefined);
+  const connected = await sse.waitFor("server.connected", () => true, 5_000).catch(() => undefined);
+  ok("server.connected first frame carries data.stream UUID", typeof (connected?.data as { stream?: string } | undefined)?.stream === "string", JSON.stringify(connected ?? {}).slice(0, 140));
 
   // 1. bootstrap GETs and envelopes
   console.log("— bootstrap GETs —");
-  const info = await api<{ version: string; pid: number; urls: string[]; paths: Record<string, string> }>(url, "/api/info");
-  ok("GET /api/info envelope", info.status === 200 && typeof info.body.version === "string" && typeof info.body.pid === "number" && Array.isArray(info.body.urls) && typeof info.body.paths === "object");
+  const info = await api<{ version: string; pid: number; urls: string[]; paths: Record<string, string>; capabilities?: { persistentPty?: boolean } }>(url, "/api/info");
+  ok("GET /api/info envelope (2.6.6 + persistentPty)", info.status === 200 && info.body.version === "2.6.6" && typeof info.body.pid === "number" && Array.isArray(info.body.urls) && typeof info.body.paths === "object" && info.body.capabilities?.persistentPty === true, JSON.stringify(info.body).slice(0, 200));
 
   const location = await api<{ directory: string; project: { id: string; directory: string; canonical: string } }>(url, "/api/location");
   ok("GET /api/location envelope", location.status === 200 && typeof location.body.directory === "string" && typeof location.body.project?.directory === "string" && typeof location.body.project?.canonical === "string");
@@ -210,6 +218,9 @@ async function main(): Promise<void> {
 
   const form0 = await api<{ data?: unknown[] }>(url, `/api/session/${encodeURIComponent(sessionId)}/form`);
   ok("GET /api/session/:id/form {data:[]}", form0.status === 200 && Array.isArray(form0.body.data) && form0.body.data.length === 0);
+
+  const createdFrame = sse.events.find((e) => e.type === "session.created" && (e.data as { sessionID?: string }).sessionID === sessionId);
+  ok("session.created durable {seq:1,version:1}", createdFrame?.durable?.seq === 1 && createdFrame?.durable?.version === 1, JSON.stringify(createdFrame?.durable ?? {}));
 
   // 3. prompt + streaming events
   console.log("— prompt + /api/event streaming —");
@@ -277,12 +288,23 @@ async function main(): Promise<void> {
   ok("POST /api/session/:id/interrupt → 200", interrupted.status === 200);
 
   const diff = await api<unknown>(url, `/api/session/${encodeURIComponent(sessionId)}/diff`);
-  ok("GET /api/session/:id/diff → 501 (optional panel)", diff.status === 501);
+  ok("GET /api/session/:id/diff → 200 empty list (no diff provider yet)", diff.status === 200 && Array.isArray((diff.body as { data?: unknown[] }).data), `status ${diff.status}`);
 
   const removed = await api<unknown>(url, `/api/session/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   ok("DELETE /api/session/:id → 204", removed.status === 204);
   const gone = await api<unknown>(url, `/api/session/${encodeURIComponent(sessionId)}`);
   ok("deleted session returns 404", gone.status === 404);
+
+  // Mixed durable stream: route-direct and translated events share one
+  // per-aggregate counter — strictly increasing, no resets before the delete.
+  const durableSeqs = sse.events
+    .filter((e) => e.durable !== undefined && e.durable.aggregateID === sessionId && createdFrame !== undefined && e !== createdFrame)
+    .map((e) => e.durable!.seq);
+  ok(
+    "durable seqs strictly increase across mixed producers",
+    durableSeqs.every((s, i) => i === 0 || s > durableSeqs[i - 1]!),
+    JSON.stringify(durableSeqs),
+  );
 
   await server.stop();
 

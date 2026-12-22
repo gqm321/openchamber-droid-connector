@@ -1,26 +1,41 @@
 /**
  * HTTP + SSE server exposing the OpenCode API subset (M1) backed by Droid.
+ *
+ * V1 routes (OpenChamber 1.24.x surface) live here; every `/api/*` request and
+ * WebSocket upgrade is delegated to the modular `src/v2/` dispatcher
+ * (OpenCode 2.6.6 / Rune Desktop surface, see docs/v2.6/).
  */
 
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
-import { randomUUID } from "node:crypto";
+import type { Duplex } from "node:stream";
 import { appendFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { SessionManager } from "./sessions.js";
 import { attachmentsOf } from "./attachments.js";
 import { agentDescription, getAgentName, getExposedAgentNames } from "./agent-name.js";
 import { loadCatalog, recordContextLimit, type Catalog } from "./catalog.js";
 import { stopDaemon } from "./daemon.js";
 import {
-  defaultV2Model,
-  flattenModels,
-  toV2Message,
-  toV2Session,
-  V2EventTranslator,
-  type V2Session,
-} from "./v2.js";
+  createV2Context,
+  createV2Router,
+  handleV2Upgrade,
+  type V2Router,
+} from "./v2/router.js";
+import { DurableSequencer } from "./v2/sequencer.js";
+import { createServerConnectedEvent, V2EventTranslator, V2EventTypeFilter } from "./v2/events.js";
+import { FormBridge } from "./v2/forms.js";
+import { BlobStore } from "./v2/blobs.js";
+import { WorktreeManager } from "./v2/worktree.js";
+import { PtyManager } from "./v2/pty-manager.js";
+import { createBootstrapRoutes } from "./v2/routes-bootstrap.js";
+import { createSessionRoutes } from "./v2/routes-session.js";
+import { createInteractiveRoutes } from "./v2/routes-interactive.js";
+import { createWorkspaceRoutes, type WorkspaceRoutesHandler } from "./v2/routes-workspace.js";
+import { createPtyRoutes } from "./v2/routes-pty.js";
+import { createPtyUpgradeHandler } from "./v2/pty-ws.js";
+import type { V2Envelope } from "./v2/types.js";
 import type { OCEvent, OCModelRef, OCPromptBody, OCSession } from "./types.js";
 
 const DEBUG_LOG = process.env.OCDROID_DEBUG_LOG ?? join(tmpdir(), "openchamber-droid-debug.log");
@@ -58,13 +73,6 @@ function debugLog(line: string): void {
   if (process.env.OCDROID_DEBUG) appendFileSync(DEBUG_LOG, line + "\n");
 }
 
-function numberParam(value: string | null): number | undefined {
-  if (value === null || value === "") return undefined;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : undefined;
-}
-
-/** v2 model refs carry `variant` (the reasoning effort) next to the model id. */
 /** A PATCH `metadata` must be a plain object; anything else is ignored rather than wiping what is stored. */
 function metadataFromBody(raw: unknown): Record<string, unknown> | undefined {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
@@ -87,27 +95,121 @@ export interface AdapterServerOptions {
   host: string;
   /** Fallback directory when requests carry no ?directory= param. */
   defaultDirectory: string;
+  /**
+   * Inject a SessionManager (tests). Defaults to the real Droid-backed one,
+   * whose event sink is wired to this server's broadcast.
+   */
+  sessions?: SessionManager | undefined;
+  /** Inject a catalog loader (tests). Defaults to the real Droid catalog. */
+  getCatalog?: (() => Promise<Catalog>) | undefined;
+}
+
+/** SSE subscriber: protocol flavor plus the parsed `types` whitelist (v2). */
+interface SseSubscription {
+  flavor: "v1" | "v2";
+  filter: V2EventTypeFilter | undefined;
 }
 
 export class AdapterServer {
   private server: Server;
   private sessions: SessionManager;
   /** SSE subscribers tagged by protocol flavor: v1 (`/event`) or v2 (`/api/event`). */
-  private sseClients = new Map<ServerResponse, "v1" | "v2">();
-  private v2events = new V2EventTranslator();
+  private sseClients = new Map<ServerResponse, SseSubscription>();
+  /** Shared per-aggregate durable.seq source (translator + routes). */
+  private readonly durableSeq = new DurableSequencer();
+  private v2events: V2EventTranslator;
+  private ctx: ReturnType<typeof createV2Context>;
+  private v2Router: V2Router;
+  private workspaceRoutes: WorkspaceRoutesHandler | undefined;
+  /** Raw sockets handed to upgrade handlers, so stop() can reclaim them. */
+  private readonly upgradeSockets = new Set<Duplex>();
   private catalogPromise: Promise<Catalog> | undefined;
   private loadedCatalog: Catalog | undefined;
   private actualPort: number | undefined;
+  private stopped = false;
 
   constructor(private options: AdapterServerOptions) {
-    this.sessions = new SessionManager((directory, event) => this.broadcast(directory, event), undefined, options.defaultDirectory);
+    this.sessions =
+      options.sessions ??
+      new SessionManager((directory, event) => this.broadcast(directory, event), undefined, options.defaultDirectory);
+    if (options.sessions !== undefined) options.sessions.setSink((directory, event) => this.broadcast(directory, event));
     this.sessions.setEffortResolver(async (modelID) => (await this.catalog()).efforts?.[modelID]);
     this.sessions.setContextLimitRecorder((modelID, limit) => recordContextLimit(this.loadedCatalog, modelID, limit));
+
+    // --- 2.6.6 V2 stack ------------------------------------------------
+    const formBridge = new FormBridge(this.sessions);
+    const blobStore = new BlobStore();
+    const worktrees = new WorktreeManager({
+      defaultDirectory: options.defaultDirectory,
+      emitV2Event: (directory, event) => this.fanoutV2(directory, event),
+      // projectIDs are directory paths in this adapter (OCSession.projectID).
+      resolveProject: (projectID: string) => {
+        if (samePath(projectID, options.defaultDirectory)) return options.defaultDirectory;
+        try {
+          for (const s of this.sessions.listAll()) {
+            if (samePath(s.directory, projectID) || samePath(s.projectID, projectID)) return s.directory;
+          }
+        } catch {
+          /* listing unavailable — fall through */
+        }
+        return undefined;
+      },
+    });
+
+    this.v2events = new V2EventTranslator({
+      forms: formBridge,
+      version: process.env.OCDROID_V2_VERSION?.trim() || "2.6.6",
+      seq: (aggregateID) => this.durableSeq.next(aggregateID),
+      releaseSeq: (aggregateID) => this.durableSeq.release(aggregateID),
+      // A session created with a client-supplied id is addressed by that id in
+      // REST; its translated events must use the same id (and seq aggregate).
+      publicId: (sessionID) => {
+        try {
+          return this.sessions.getPublicId(sessionID);
+        } catch {
+          return undefined;
+        }
+      },
+    });
+
+    this.ctx = createV2Context({
+      defaultDirectory: options.defaultDirectory,
+      // The real URL is only known after listen(); start() refreshes it.
+      serverUrl: `http://${options.host}:${options.port}`,
+      sessions: this.sessions,
+      getCatalog: () => this.catalog(),
+      emitV2Event: (directory, event) => this.fanoutV2(directory, event),
+      durableSeq: this.durableSeq,
+      forms: formBridge,
+      blobs: blobStore,
+      worktrees,
+    });
+    const ctx = this.ctx;
+    // PtyManager needs the finished context (it fans its events out through it).
+    ctx.ptys = new PtyManager(ctx);
+    ctx.subRouters.push(
+      createBootstrapRoutes(ctx),
+      createSessionRoutes(ctx),
+      createInteractiveRoutes(ctx),
+      (this.workspaceRoutes = createWorkspaceRoutes(ctx, { worktrees })),
+      createPtyRoutes(ctx),
+    );
+    ctx.upgradeHandlers.push(createPtyUpgradeHandler(ctx));
+    this.v2Router = createV2Router(ctx);
+
     this.server = createServer((req, res) => void this.route(req, res));
+    this.server.on("upgrade", (req, socket, head) => {
+      this.upgradeSockets.add(socket);
+      socket.on("close", () => this.upgradeSockets.delete(socket));
+      void handleV2Upgrade(req, socket, head, this.ctx).finally(() => this.upgradeSockets.delete(socket));
+    });
   }
 
   private catalog(): Promise<Catalog> {
-    this.catalogPromise ??= loadCatalog(this.options.defaultDirectory)
+    this.catalogPromise ??= (this.options.getCatalog !== undefined
+      ? Promise.resolve().then(this.options.getCatalog)
+      : loadCatalog(this.options.defaultDirectory)
+    )
       .then((cat) => {
         this.loadedCatalog = cat;
         return cat;
@@ -126,6 +228,8 @@ export class AdapterServer {
     });
     const addr = this.server.address();
     this.actualPort = typeof addr === "object" && addr !== null ? addr.port : this.options.port;
+    // The context advertises urls[] in /api/info — refresh with the real port.
+    this.ctx.serverUrl = this.url;
     // Warm the model catalog via `listModels()` (no probe session created).
     void this.catalog();
   }
@@ -136,7 +240,24 @@ export class AdapterServer {
   }
 
   async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
     for (const res of this.sseClients.keys()) res.end();
+    this.sseClients.clear();
+    try {
+      await this.ctx.ptys.shutdownAll();
+    } catch (err) {
+      console.error("[pty] shutdownAll failed:", err instanceof Error ? err.message : err);
+    }
+    this.workspaceRoutes?.closeWatchers();
+    for (const socket of [...this.upgradeSockets]) {
+      try {
+        socket.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
+    this.upgradeSockets.clear();
     await this.sessions.disposeAll();
     await stopDaemon();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -148,25 +269,82 @@ export class AdapterServer {
 
   private broadcast(_directory: string, event: OCEvent): void {
     const v1Frame = `data: ${JSON.stringify(event)}\n\n`;
-    const v2Frames = this.v2events.translate(_directory, event).map((frame) => `data: ${JSON.stringify(frame)}\n\n`);
-    for (const [res, flavor] of this.sseClients) {
+    // Translate once — the translator's state machine must advance exactly
+    // once per OCEvent regardless of how many subscribers are attached.
+    const v2Frames = this.v2events.translate(_directory, event);
+    for (const [res, sub] of this.sseClients) {
       if (res.writableEnded) continue;
-      if (flavor === "v2") {
-        for (const frame of v2Frames) res.write(frame);
+      if (sub.flavor === "v2") {
+        for (const frame of v2Frames) this.writeV2Frame(res, sub, _directory, frame);
       } else {
         res.write(v1Frame);
       }
     }
   }
 
-  private handleSSE(res: ServerResponse, flavor: "v1" | "v2"): void {
+  /** Route-direct V2 envelopes (Track A–E) fan out to the v2 subscribers only. */
+  private fanoutV2 = (directory: string, event: V2Envelope): void => {
+    for (const [res, sub] of this.sseClients) {
+      if (sub.flavor === "v2") this.writeV2Frame(res, sub, directory, event);
+    }
+  };
+
+  /**
+   * Write one frame to one subscriber: the per-connection `types` filter runs
+   * here (after the translator state advanced, before the write), followed by
+   * the cross-source duplicate guard for dual-producers (see dedupeV2).
+   */
+  private writeV2Frame(res: ServerResponse, sub: SseSubscription, directory: string, frame: V2Envelope): void {
+    if (sub.filter !== undefined && !sub.filter.allows(frame.type)) return;
+    if (this.isDuplicateV2(directory, frame)) return;
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(frame)}\n\n`);
+  }
+
+  // ---------------------------------------------------------------
+  // Dual-producer duplicate guard
+  // ---------------------------------------------------------------
+
+  /**
+   * Some logical events reach the V2 stream twice: the SessionManager emits an
+   * OCEvent (translated by the SSE translator) AND the route that triggered the
+   * action emits its own envelope through `ctx.emitV2Event` (Track A's contract,
+   * asserted by its tests). Both describe one action — deliver one frame.
+   *
+   * Only event types with a dual producer are guarded, and the identity key is
+   * type-specific so legitimate repeats (two tool calls finishing quickly, two
+   * prompt turns) are never swallowed. The window only needs to cover the
+   * microseconds between the two producers of one request.
+   */
+  private static readonly DEDUP_WINDOW_MS = 1_500;
+  private readonly v2Recent = new Map<string, number>();
+
+  private isDuplicateV2(directory: string, frame: V2Envelope): boolean {
+    const key = dedupeV2Key(directory, frame);
+    if (key === undefined) return false;
+    const now = Date.now();
+    const until = this.v2Recent.get(key);
+    if (until !== undefined && until > now) return true;
+    this.v2Recent.set(key, now + AdapterServer.DEDUP_WINDOW_MS);
+    if (this.v2Recent.size > 256) {
+      for (const [k, expiry] of this.v2Recent) {
+        if (expiry <= now) this.v2Recent.delete(k);
+      }
+    }
+    return false;
+  }
+
+  private handleSSE(req: IncomingMessage, res: ServerResponse, flavor: "v1" | "v2", url: URL): void {
+    // V2 subscribers authenticate like every other /api/* route.
+    if (flavor === "v2" && !this.ctx.auth.requireBasic(req, res)) return;
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
       "Access-Control-Allow-Origin": "*",
     });
-    this.sseClients.set(res, flavor);
+    const filter = flavor === "v2" ? V2EventTypeFilter.fromURL(url) : undefined;
+    this.sseClients.set(res, { flavor, filter });
     // OpenChamber's SSE proxy aborts an upstream that is silent for 20s, so
     // mirror real opencode's `: heartbeat` comment keepalive.
     const heartbeat = setInterval(() => {
@@ -178,9 +356,10 @@ export class AdapterServer {
       this.sseClients.delete(res);
     });
     // OpenCode emits server.connected on subscribe; OpenChamber waits for it.
+    // The 2.6.6 first frame must carry a fresh `data.stream` UUID.
     const connected =
       flavor === "v2"
-        ? { id: `evt_${Date.now()}`, created: Date.now(), type: "server.connected", location: { directory: this.options.defaultDirectory }, data: {} }
+        ? createServerConnectedEvent(this.options.defaultDirectory)
         : { type: "server.connected", properties: {} };
     res.write(`data: ${JSON.stringify(connected)}\n\n`);
   }
@@ -196,8 +375,11 @@ export class AdapterServer {
       res.on("finish", () => debugLog(`[http]   -> ${res.statusCode} ${req.method} ${req.url} ${Date.now() - started}ms${(res as { ocCount?: number }).ocCount !== undefined ? ` items=${(res as { ocCount?: number }).ocCount}` : ""}`));
     }
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-opencode-directory");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, x-opencode-directory, x-opencode-ticket, X-OpenCode-Capabilities",
+    );
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -224,17 +406,17 @@ export class AdapterServer {
 
     // SSE stream (v2 clients subscribe at /api/event; v1 at /event)
     if (method === "GET" && (path === "/event" || path === "/global/event")) {
-      this.handleSSE(res, "v1");
+      this.handleSSE(req, res, "v1", url);
       return;
     }
-    if (method === "GET" && path === "/api/event") {
-      this.handleSSE(res, "v2");
+    if (method === "GET" && (path === "/api/event" || path === "/api/event/")) {
+      this.handleSSE(req, res, "v2", url);
       return;
     }
 
-    // --- opencode v2 API surface (OpenChamber 2.0.4 web UI) ---
+    // --- OpenCode 2.6.6 API surface (Rune Desktop / src/v2 dispatcher) ---
     if (path === "/api" || path.startsWith("/api/")) {
-      await this.handleV2(req, res, url, path, method, directory);
+      await this.v2Router.handle(req, res, url, path, method, directory);
       return;
     }
 
@@ -496,396 +678,6 @@ export class AdapterServer {
     this.json(res, 404, { name: "NotFoundError", data: { message: `no route: ${method} ${path}` } });
   }
 
-  // ---------------------------------------------------------------
-  // opencode v2 API surface (OpenChamber 2.0.4 web UI)
-  // ---------------------------------------------------------------
-
-  private v2Agents(): Array<{ id: string; name: string; description: string; mode: string; hidden: boolean; options: Record<string, unknown> }> {
-    return getExposedAgentNames().map((name) => ({
-      id: name,
-      name,
-      description: agentDescription(name),
-      mode: "primary",
-      hidden: false,
-      options: {},
-    }));
-  }
-
-  private v2Session(info: OCSession): V2Session {
-    const managed = this.sessions.get(info.id);
-    return toV2Session(info, { model: managed?.model, agent: getAgentName() });
-  }
-
-  /** v2 `/api/project` list: the adapter has no project registry, so expose the
-   * directories it knows about (the default plus every restorable session). */
-  private v2Projects(): Array<Record<string, unknown>> {
-    const dirs = new Set<string>([this.options.defaultDirectory]);
-    for (const s of this.sessions.listAll()) dirs.add(s.directory);
-    const now = Date.now();
-    return [...dirs].map((dir) => ({
-      id: dir,
-      canonical: dir,
-      time: { created: now, updated: now },
-      sandboxes: [],
-    }));
-  }
-
-  private async handleV2(
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    path: string,
-    method: string,
-    directory: string,
-  ): Promise<void> {
-    const location = { directory };
-    const withLocation = (data: unknown) => ({ location, data });
-
-    // --- bootstrap ---
-    if (path === "/api/info" && method === "GET") {
-      this.json(res, 200, {
-        version: OPENCODE_COMPAT_VERSION ?? "2.0.18",
-        pid: process.pid,
-        urls: [this.url],
-        paths: { tmp: tmpdir() },
-      });
-      return;
-    }
-    if (path === "/api/location" && method === "GET") {
-      this.json(res, 200, { directory, project: { id: directory, directory, canonical: directory } });
-      return;
-    }
-    if (path === "/api/config" && method === "GET") {
-      this.json(res, 200, []);
-      return;
-    }
-    if (path === "/api/provider" && method === "GET") {
-      const cat = await this.catalog();
-      this.json(res, 200, withLocation(cat.providers.map((p) => ({ ...p, activation: "enabled" }))));
-      return;
-    }
-    if (path === "/api/model" && method === "GET") {
-      const cat = await this.catalog();
-      this.json(res, 200, withLocation(flattenModels(cat)));
-      return;
-    }
-    if (path === "/api/model/default" && method === "GET") {
-      const cat = await this.catalog();
-      this.json(res, 200, withLocation(defaultV2Model(cat) ?? null));
-      return;
-    }
-    if (path === "/api/agent" && method === "GET") {
-      this.json(res, 200, withLocation(this.v2Agents()));
-      return;
-    }
-    const agentMatch = path.match(/^\/api\/agent\/([^/]+)$/);
-    if (agentMatch && method === "GET") {
-      const agentId = decodeURIComponent(agentMatch[1]!);
-      const agent = this.v2Agents().find((a) => a.id === agentId);
-      if (!agent) {
-        this.json(res, 404, { name: "NotFoundError", data: { message: `agent not found: ${agentId}` } });
-        return;
-      }
-      this.json(res, 200, withLocation(agent));
-      return;
-    }
-    if (path === "/api/command" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-    if (path === "/api/skill" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-
-    // --- project / vcs / permission / form (2.0.4 bootstrap) ---
-    if (path === "/api/project" && method === "GET") {
-      this.json(res, 200, this.v2Projects());
-      return;
-    }
-    const projectMatch = path.match(/^\/api\/project\/([^/]+)$/);
-    if (projectMatch && method === "PATCH") {
-      const projectId = decodeURIComponent(projectMatch[1]!);
-      const body = (await this.body(req)) as { canonical?: string };
-      this.json(res, 200, {
-        id: projectId,
-        canonical: body.canonical ?? projectId,
-        time: { created: 0, updated: Date.now() },
-        sandboxes: [],
-      });
-      return;
-    }
-    if (path === "/api/permission/request" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-    if (path === "/api/permission/saved" && method === "GET") {
-      this.json(res, 200, { data: [] });
-      return;
-    }
-    if (path.match(/^\/api\/permission\/saved\/[^/]+$/) && method === "DELETE") {
-      res.writeHead(204).end();
-      return;
-    }
-    if (path === "/api/form" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-    if (path === "/api/vcs" && method === "GET") {
-      this.json(res, 200, withLocation({ branch: {} }));
-      return;
-    }
-    if (path === "/api/vcs/base" && method === "GET") {
-      this.json(res, 200, withLocation(null));
-      return;
-    }
-    if (path === "/api/vcs/status" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-    if (path === "/api/vcs/branch" && method === "GET") {
-      this.json(res, 200, withLocation([]));
-      return;
-    }
-    if (path === "/api/vcs/diff" && method === "GET") {
-      this.json(res, 200, withLocation(""));
-      return;
-    }
-
-    // --- sessions ---
-    if (path === "/api/session" && method === "GET") {
-      const dir = url.searchParams.get("directory") ?? url.searchParams.get("location");
-      const search = url.searchParams.get("search");
-      const limit = numberParam(url.searchParams.get("limit"));
-      let infos = dir !== null && dir !== "" ? this.sessions.list(dir) : this.sessions.listAll();
-      if (search) infos = infos.filter((s) => s.title.toLowerCase().includes(search.toLowerCase()));
-      const sessions = infos.map((info) => this.v2Session(info));
-      sessions.sort((a, b) => b.time.updated - a.time.updated);
-      const page = limit !== undefined ? sessions.slice(0, limit) : sessions;
-      // The 2.0.4 UI reads `cursor.previous` unconditionally — a list body
-      // without a cursor throws "Cannot read properties of undefined".
-      this.json(res, 200, { data: page, cursor: { previous: null, next: null } });
-      return;
-    }
-    if (path === "/api/session" && method === "POST") {
-      const body = (await this.body(req)) as {
-        title?: string;
-        parentID?: string;
-        location?: { directory?: string };
-      };
-      const dir = body.location?.directory ?? directory;
-      const info = await this.sessions.create(dir, body.title, body.parentID);
-      this.json(res, 200, { data: this.v2Session(info) });
-      return;
-    }
-    if (path === "/api/session/active" && method === "GET") {
-      const data: Record<string, { type: "running" }> = {};
-      for (const [id, status] of Object.entries(this.sessions.statuses())) {
-        if (status.type !== "idle") data[id] = { type: "running" };
-      }
-      this.json(res, 200, { data });
-      return;
-    }
-
-    const sessionMatch = path.match(/^\/api\/session\/([^/]+)(\/.+)?$/);
-    if (sessionMatch) {
-      const sessionId = decodeURIComponent(sessionMatch[1]!);
-      const sub = sessionMatch[2] ?? "";
-      const managed = this.sessions.get(sessionId);
-      if (!managed) {
-        this.json(res, 404, { name: "NotFoundError", data: { message: `session not found: ${sessionId}` } });
-        return;
-      }
-
-      const messageMatch = sub.match(/^\/message\/([^/]+)$/);
-      if (messageMatch && method === "GET") {
-        const messageId = decodeURIComponent(messageMatch[1]!);
-        const found = (this.sessions.messages(sessionId) ?? []).find((m) => m.info.id === messageId);
-        if (!found) {
-          this.json(res, 404, { name: "MessageNotFoundError", data: { message: `message not found: ${messageId}` } });
-          return;
-        }
-        this.json(res, 200, { data: toV2Message(found) });
-        return;
-      }
-
-      // Forms/permissions have no adapter-side store; answer the lifecycle routes
-      // the 2.0.4 UI polls rather than 404ing the whole panel.
-      const formMatch = sub.match(/^\/form\/([^/]+)(\/reply)?$/);
-      if (formMatch) {
-        const formId = decodeURIComponent(formMatch[1]!);
-        if (formMatch[2] === "/reply" && method === "POST") {
-          await this.body(req);
-          res.writeHead(204).end();
-          return;
-        }
-        if (method === "DELETE") {
-          res.writeHead(204).end();
-          return;
-        }
-        if (method === "GET") {
-          this.json(res, 404, { name: "FormNotFoundError", data: { message: `form not found: ${formId}` } });
-          return;
-        }
-      }
-      const permissionMatch = sub.match(/^\/permission\/([^/]+)(\/reply)?$/);
-      if (permissionMatch) {
-        const requestId = decodeURIComponent(permissionMatch[1]!);
-        if (permissionMatch[2] === "/reply" && method === "POST") {
-          const body = (await this.body(req)) as { reply?: string };
-          const reply = body.reply === "always" || body.reply === "reject" ? body.reply : "once";
-          this.sessions.replyPermission(requestId, reply);
-          res.writeHead(204).end();
-          return;
-        }
-        if (method === "GET") {
-          this.json(res, 404, { name: "PermissionNotFoundError", data: { message: `permission not found: ${requestId}` } });
-          return;
-        }
-      }
-
-      switch (`${method} ${sub}`) {
-        case "GET ": {
-          this.json(res, 200, { data: this.v2Session(managed.info) });
-          return;
-        }
-        case "PATCH ": {
-          const body = (await this.body(req)) as { title?: string; time?: { archived?: number | null }; metadata?: unknown };
-          await this.sessions.update(sessionId, {
-            title: body.title,
-            archived: archivedFromBody(body.time),
-            metadata: metadataFromBody(body.metadata),
-          });
-          res.writeHead(204).end();
-          return;
-        }
-        case "DELETE ": {
-          await this.sessions.remove(sessionId);
-          res.writeHead(204).end();
-          return;
-        }
-        case "GET /message": {
-          const order = url.searchParams.get("order");
-          const limit = numberParam(url.searchParams.get("limit"));
-          let messages = (this.sessions.messages(sessionId) ?? []).map((m) => toV2Message(m));
-          if (order !== "asc") messages = messages.reverse(); // v2 default is newest-first
-          if (limit !== undefined) messages = messages.slice(0, limit);
-          this.json(res, 200, { data: messages, cursor: { previous: null, next: null } });
-          return;
-        }
-        case "POST /prompt": {
-          const body = (await this.body(req)) as {
-            id?: string;
-            text?: string;
-            model?: { providerID?: string; id?: string; modelID?: string; variant?: string };
-            delivery?: string;
-            agent?: string;
-          };
-          const text = typeof body.text === "string" ? body.text : "";
-          const messageID = typeof body.id === "string" && body.id !== "" ? body.id : `msg_${randomUUID().replaceAll("-", "")}`;
-          const model = modelRefFromBody(body.model);
-          void this.sessions.prompt(sessionId, text, model, false, messageID, variantFromBody(body.model), [], typeof body.agent === "string" ? body.agent : undefined).catch((err) => {
-            console.error(`[prompt] session ${sessionId} failed:`, err);
-          });
-          const delivery = typeof body.delivery === "string" ? body.delivery : "steer";
-          this.json(res, 200, {
-            data: {
-              id: messageID,
-              sessionID: sessionId,
-              time: { created: Date.now() },
-              type: "user",
-              text,
-              payload: { text },
-              delivery,
-            },
-          });
-          return;
-        }
-        case "POST /compact": {
-          try {
-            await this.sessions.compact(sessionId);
-            res.writeHead(204).end();
-          } catch (err) {
-            this.compactFailed(res, sessionId, err);
-          }
-          return;
-        }
-        case "POST /interrupt": {
-          await this.sessions.abort(sessionId);
-          this.json(res, 200, { data: true });
-          return;
-        }
-        case "POST /agent": {
-          await this.body(req); // agent is fixed per connector — acknowledge and ignore
-          res.writeHead(204).end();
-          return;
-        }
-        case "POST /model": {
-          // The UI awaits this before every prompt (applySendSelection →
-          // switchModel), so it is the only route from the bottom-right picker
-          // to Droid. Dropping the body used to leave the UI showing a model Droid
-          // never ran. 204 empty is the contract; 400/404 are the statuses the
-          // client declares, and a loud failure beats a silent drift.
-          const body = (await this.body(req)) as { model?: { providerID?: string; id?: string; modelID?: string; variant?: string } };
-          const ref = modelRefFromBody(body.model);
-          if (ref === undefined) {
-            this.json(res, 400, { error: "model is required: {providerID, modelID}" });
-            return;
-          }
-          try {
-            const resolved = await this.sessions.setModel(sessionId, ref, variantFromBody(body.model));
-            if (resolved.modelID !== ref.modelID || resolved.providerID !== ref.providerID) {
-              // Droid resolved the request to a different concrete model (alias or
-              // provider-reported id). Not an error, but the reason the UI ends
-              // up showing something other than what was picked.
-              debugLog(`[model] session ${sessionId}: Droid resolved ${ref.providerID}/${ref.modelID} -> ${resolved.providerID}/${resolved.modelID}`);
-            }
-            res.writeHead(204).end();
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            console.error(`[model] session ${sessionId} → ${ref.providerID}/${ref.modelID} failed:`, message);
-            this.json(res, message.startsWith("unknown session:") ? 404 : 400, { error: message });
-          }
-          return;
-        }
-        case "GET /form": {
-          this.json(res, 200, { data: [] });
-          return;
-        }
-        case "GET /permission": {
-          this.json(res, 200, { data: [] });
-          return;
-        }
-        case "GET /inbox": {
-          this.json(res, 200, { data: [] });
-          return;
-        }
-        case "POST /revert":
-        case "POST /unrevert":
-        case "POST /revert/stage":
-        case "DELETE /revert":
-        case "POST /revert/commit": {
-          this.json(res, 501, {
-            name: "NotImplemented",
-            error: REVERT_UNSUPPORTED_MESSAGE,
-            data: { message: REVERT_UNSUPPORTED_MESSAGE },
-          });
-          return;
-        }
-        case "GET /diff":
-        case "GET /context": {
-          this.json(res, 501, { name: "NotImplemented", data: { message: `${method} ${path} is not implemented by this connector` } });
-          return;
-        }
-        default:
-          this.json(res, 501, { name: "NotImplemented", data: { message: `${method} ${path} not implemented` } });
-          return;
-      }
-    }
-
-    this.json(res, 404, { name: "NotFoundError", data: { message: `no route: ${method} ${path}` } });
-  }
-
   private compactFailed(res: ServerResponse, sessionId: string, err: unknown): void {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[compact] session ${sessionId} failed:`, message);
@@ -913,5 +705,71 @@ export class AdapterServer {
       });
       req.on("error", reject);
     });
+  }
+}
+
+// ---------------------------------------------------------------------
+// Duplicate-guard key extraction
+// ---------------------------------------------------------------------
+
+type Json = Record<string, unknown>;
+
+function asRecord(value: unknown): Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : {};
+}
+
+function stableJson(value: unknown): string {
+  if (value === undefined) return "";
+  if (value === null) return "null";
+  if (typeof value !== "object") return String(value);
+  const record = value as Json;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(record[k])}`).join(",")}}`;
+}
+
+/**
+ * Identity key for one logical event across its dual producers, or undefined
+ * when the event type has no dual producer (never deduplicated).
+ */
+function dedupeV2Key(directory: string, frame: V2Envelope): string | undefined {
+  if (frame.durable === undefined) return undefined; // only durable frames have dual producers
+  const data = frame.data;
+  const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
+  switch (frame.type) {
+    case "session.created":
+    case "session.deleted":
+    case "session.archived":
+    case "session.unarchived":
+      return `${frame.type}\u241f${sessionID}`;
+    case "session.renamed":
+      return `${frame.type}\u241f${sessionID}\u241f${typeof data.title === "string" ? data.title : ""}`;
+    case "session.metadata.updated":
+      return `${frame.type}\u241f${sessionID}\u241f${stableJson(data.metadata)}`;
+    case "session.model.selected": {
+      const model = asRecord(data.model);
+      return `${frame.type}\u241f${sessionID}\u241f${typeof model.id === "string" ? model.id : ""}`;
+    }
+    case "session.agent.selected":
+      return `${frame.type}\u241f${sessionID}\u241f${typeof data.agent === "string" ? data.agent : ""}`;
+    case "session.forked":
+      return `${frame.type}\u241f${sessionID}\u241f${typeof data.parentID === "string" ? data.parentID : ""}`;
+    case "session.compaction.started":
+    case "session.compaction.ended":
+    case "session.compaction.failed":
+      return `${frame.type}\u241f${sessionID}`;
+    case "session.viewed":
+      return `${frame.type}\u241f${sessionID}`;
+    default:
+      return undefined;
+  }
+}
+
+/** Path equality for project resolution (resolves relative forms). */
+function samePath(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    return resolve(a) === resolve(b);
+  } catch {
+    return false;
   }
 }
