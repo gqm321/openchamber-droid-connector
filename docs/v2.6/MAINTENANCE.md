@@ -395,13 +395,16 @@ npx tsx /tmp/check.ts Session.Info /tmp/body.json
 | compact 后上下文环为 0 | summary 消息 `tokens.input` | `getContextStats().used=0` 且无 `summaryTokens` 回退 |
 | PTY 重连丢输出 | 客户端 `cursor` 与环形缓冲 `startOffset` | 游标早于保留区（`truncated`）；未按全局偏移续传 |
 | 权限/表单卡不显示 | `/permission`、`/form` 返回的 `sessionID` | payload 用内部 ID；AT-SPI 对 Electron 弹层不可见（先查数据再查 UI） |
+| 从 Rune 点链接打开的 Edge/浏览器是“新配置” | 启动 Rune 的环境是否重定向了 `XDG_CONFIG_HOME` | 隔离环境被浏览器继承；改用 `RUNE_DIRS_ROOT` 隔离 Rune 自身，保留用户的 XDG 环境 |
 | WS 403 | ticket 是否单次、是否过期、是否带 `x-opencode-ticket:1` | ticket 重放/跨 PTY；密码被环境覆盖 |
 
 ### 7.5 GUI 调试（deskwright）
 
 Linux GNOME (Wayland) 用 deskwright MCP：默认隔离 headless 桌面；**语义控件优先**，AT-SPI 穷尽后才允许有限截图/坐标点击。
 启动 Rune 时可写一个 wrapper 脚本导出 `OPENCODE_NO_LOCAL_SERVER=1`、`OPENCODE_SERVER_URL`、`OPENCODE_SERVER_PASSWORD`
-与隔离的 `XDG_*_HOME`，再用 `launch_app` 以 argv 启动。详见 [RUNE-TESTING.md](./RUNE-TESTING.md) 与 deskwright 技能。
+与隔离用的 `RUNE_DIRS_ROOT`，再用 `launch_app` 以 argv 启动。**不要用 `XDG_*_HOME` 做隔离**：Rune 打开外部链接或
+调用外部程序时，子进程会继承环境，被重定向的 `XDG_CONFIG_HOME` 会让 Edge 等浏览器以全新 profile 启动
+（见 §7.4 故障表）。详见 [RUNE-TESTING.md](./RUNE-TESTING.md) 与 deskwright 技能。
 
 ---
 

@@ -17,7 +17,7 @@ Environment overrides:
   OCDROID_PORT          Adapter listen port (default: 4096)
   OCDROID_DIRECTORY     Workspace exposed to Rune (default: current directory)
   RUNE_APP              Rune executable (default: squashfs-root/AppRun)
-  RUNE_PROFILE_ROOT     Isolated Rune profile root
+  RUNE_PROFILE_ROOT     Isolated Rune profile root (Rune's own dirs: <root>/rune)
   OCDROID_ADAPTER_LOG   Adapter log path (default: <profile>/adapter.log)
 
 The script starts the adapter (or reuses one already listening on the same
@@ -33,6 +33,12 @@ PORT="${OCDROID_PORT:-4096}"
 WORKSPACE="${OCDROID_DIRECTORY:-$PWD}"
 RUNE_APP="${RUNE_APP:-$ROOT_DIR/squashfs-root/AppRun}"
 PROFILE_ROOT="${RUNE_PROFILE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/opencode-rune-droid}"
+# Isolate Rune with its own RUNE_DIRS_ROOT switch instead of redirected
+# XDG_*_HOME variables: child processes Rune launches (the default browser,
+# the file manager, ...) inherit the environment, and a redirected
+# XDG_CONFIG_HOME makes Edge/Chromium start with a brand-new profile instead
+# of the user's.
+RUNE_DIRS="$PROFILE_ROOT/rune"
 ADAPTER_LOG="${OCDROID_ADAPTER_LOG:-$PROFILE_ROOT/adapter.log}"
 PASSWORD_FILE="$PROFILE_ROOT/.server-password"
 SERVER_URL="http://$HOST:$PORT"
@@ -54,11 +60,7 @@ if [[ ! -x "$RUNE_APP" ]]; then
   exit 1
 fi
 
-mkdir -p \
-  "$PROFILE_ROOT/data" \
-  "$PROFILE_ROOT/config" \
-  "$PROFILE_ROOT/state" \
-  "$(dirname -- "$ADAPTER_LOG")"
+mkdir -p "$RUNE_DIRS" "$(dirname -- "$ADAPTER_LOG")"
 
 # One stable password per profile: a running Rune keeps its credentials in
 # memory, so a fresh random password on every launch breaks every reconnect
@@ -83,7 +85,11 @@ running_rune_pids() {
     exe_target="$(readlink -f -- "$pid_dir/exe" 2>/dev/null || true)"
     [[ "$exe_target" == "$exe" ]] || continue
     environ_dump="$(tr '\0' '\n' <"$pid_dir/environ" 2>/dev/null || true)"
-    if grep -qxF "XDG_DATA_HOME=$PROFILE_ROOT/data" <<<"$environ_dump"; then
+    # Current launches isolate Rune with RUNE_DIRS_ROOT; keep matching the
+    # XDG redirect used by older versions of this script so a running Rune
+    # from either scheme is still detected.
+    if grep -qxF "RUNE_DIRS_ROOT=$RUNE_DIRS" <<<"$environ_dump" ||
+      grep -qxF "XDG_DATA_HOME=$PROFILE_ROOT/data" <<<"$environ_dump"; then
       printf '%s ' "$pid"
     fi
   done
@@ -165,12 +171,10 @@ fi
 
 echo "Adapter ready at $SERVER_URL (workspace: $WORKSPACE)"
 echo "Adapter log: $ADAPTER_LOG"
-echo "Rune profile: $PROFILE_ROOT"
+echo "Rune profile: $PROFILE_ROOT (Rune dirs: $RUNE_DIRS)"
 
 OPENCODE_NO_LOCAL_SERVER=1 \
 OPENCODE_SERVER_URL="$SERVER_URL" \
 OPENCODE_SERVER_PASSWORD="$PASSWORD" \
-XDG_DATA_HOME="$PROFILE_ROOT/data" \
-XDG_CONFIG_HOME="$PROFILE_ROOT/config" \
-XDG_STATE_HOME="$PROFILE_ROOT/state" \
+RUNE_DIRS_ROOT="$RUNE_DIRS" \
   "$RUNE_APP" "$@"

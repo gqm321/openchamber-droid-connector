@@ -36,7 +36,8 @@ OPENCODE_SERVER_PASSWORD="dev-local-password" \
 ./squashfs-root/AppRun
 ```
 > 若启动后进入服务器管理页未自动选中，可在 UI 点击 **Add server**，填写地址 `http://127.0.0.1:4096` 与密码 `dev-local-password`。
-> 建议测试时给 Rune 指定独立的 `XDG_DATA_HOME` / `XDG_CONFIG_HOME`（例如 `/tmp/rune-test-profile`），避免污染个人桌面端配置。
+> 建议测试时用 Rune 自带的 `RUNE_DIRS_ROOT` 隔离配置（例如 `RUNE_DIRS_ROOT=/tmp/rune-test-profile ./squashfs-root/AppRun`），避免污染个人桌面端配置；该模式下自动更新也会关闭（App 内显示 isolated run）。
+> 不要用 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` 等 XDG 变量重定向：Rune 打开外部链接时启动的 Edge 等子进程会继承这套环境，浏览器会以全新 profile 启动，看不到当前用户的收藏、登录等配置。
 
 ---
 
