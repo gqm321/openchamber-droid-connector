@@ -71,7 +71,7 @@ npm run build
 bin/launch-opencode-rune-droid.sh
 ```
 
-脚本会启动适配器、生成随机 Basic Auth 密码并等待 `/api/info` 就绪,再用独立 profile 启动 Rune;Rune 退出后自动停止适配器,不会打印或保存该临时密码。默认使用当前目录作为工作区、`127.0.0.1:4096` 作为服务地址。
+脚本会启动适配器、为每个 profile 生成一次 Basic Auth 密码(保存在 `<profile>/.server-password`,权限 0600,不打印),等待 `/api/info` 就绪,再用独立 profile 启动 Rune;Rune 退出后自动停止适配器。同一 profile 的 Rune 已在运行时脚本会拒绝启动,若同地址已有使用该密码的适配器则直接复用。默认使用当前目录作为工作区、`127.0.0.1:4096` 作为服务地址。
 
 ```bash
 # 指定工作区、端口或 Rune 可执行文件

@@ -71,7 +71,7 @@ npm run build
 bin/launch-opencode-rune-droid.sh
 ```
 
-The script starts the adapter, generates a random Basic Auth password, waits for `/api/info`, then launches Rune with an isolated profile; the adapter is stopped when Rune exits. The temporary password is neither printed nor saved. The current directory is the default workspace and `127.0.0.1:4096` the default server address.
+The script starts the adapter, generates a Basic Auth password once per profile (kept in `<profile>/.server-password`, mode 0600, never printed), waits for `/api/info`, then launches Rune with an isolated profile; the adapter is stopped when Rune exits. It refuses to launch while another Rune instance for the same profile is running, and reuses an adapter already listening on the same address with the profile's password. The current directory is the default workspace and `127.0.0.1:4096` the default server address.
 
 ```bash
 # choose workspace, port or Rune executable

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Launch Rune Desktop with this repository's Droid adapter, and stop the
-# adapter when Rune exits. No credentials are printed or persisted by this script.
+# adapter when Rune exits. The Basic Auth password is kept in the Rune profile
+# (mode 0600) so a restarted adapter still accepts Rune's reconnects; nothing
+# is printed to the terminal.
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,8 +20,10 @@ Environment overrides:
   RUNE_PROFILE_ROOT     Isolated Rune profile root
   OCDROID_ADAPTER_LOG   Adapter log path (default: <profile>/adapter.log)
 
-The script starts the adapter with a random Basic Auth password, waits for
-/api/info, then runs Rune in the foreground. The adapter is stopped on exit.
+The script starts the adapter (or reuses one already listening on the same
+host/port with this profile's password), waits for /api/info, then runs Rune in
+the foreground. The adapter is stopped on exit. The Basic Auth password is
+generated once per profile and stored as <profile>/.server-password (0600).
 EOF
   exit 0
 fi
@@ -30,6 +34,7 @@ WORKSPACE="${OCDROID_DIRECTORY:-$PWD}"
 RUNE_APP="${RUNE_APP:-$ROOT_DIR/squashfs-root/AppRun}"
 PROFILE_ROOT="${RUNE_PROFILE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/opencode-rune-droid}"
 ADAPTER_LOG="${OCDROID_ADAPTER_LOG:-$PROFILE_ROOT/adapter.log}"
+PASSWORD_FILE="$PROFILE_ROOT/.server-password"
 SERVER_URL="http://$HOST:$PORT"
 ADAPTER_PID=""
 
@@ -55,6 +60,58 @@ mkdir -p \
   "$PROFILE_ROOT/state" \
   "$(dirname -- "$ADAPTER_LOG")"
 
+# One stable password per profile: a running Rune keeps its credentials in
+# memory, so a fresh random password on every launch breaks every reconnect
+# after the adapter restarts.
+if [[ -s "$PASSWORD_FILE" ]]; then
+  PASSWORD="$(<"$PASSWORD_FILE")"
+else
+  PASSWORD="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')"
+  (umask 077 && printf '%s' "$PASSWORD" >"$PASSWORD_FILE")
+fi
+chmod 600 "$PASSWORD_FILE" 2>/dev/null || true
+
+# A second Rune launch only focuses the first instance and ignores the server
+# URL/password in the environment, so refuse instead of silently doing nothing.
+running_rune_pids() {
+  local exe pid_dir pid exe_target environ_dump
+  exe="$(readlink -f -- "$RUNE_APP")"
+  for pid_dir in /proc/[0-9]*; do
+    pid="${pid_dir#/proc/}"
+    [[ "$pid" == "$$" ]] && continue
+    [[ -e "$pid_dir/exe" ]] || continue
+    exe_target="$(readlink -f -- "$pid_dir/exe" 2>/dev/null || true)"
+    [[ "$exe_target" == "$exe" ]] || continue
+    environ_dump="$(tr '\0' '\n' <"$pid_dir/environ" 2>/dev/null || true)"
+    if grep -qxF "XDG_DATA_HOME=$PROFILE_ROOT/data" <<<"$environ_dump"; then
+      printf '%s ' "$pid"
+    fi
+  done
+}
+RUNNING_RUNE="$(running_rune_pids)"
+if [[ -n "$RUNNING_RUNE" ]]; then
+  echo "Rune is already running for profile $PROFILE_ROOT (pid: ${RUNNING_RUNE% })." >&2
+  echo "Close that window first: a second launch only focuses it and ignores the new server URL/password." >&2
+  exit 1
+fi
+
+port_in_use() {
+  node -e '
+    const net = require("node:net");
+    const socket = net.connect({ host: process.argv[1], port: Number(process.argv[2]) });
+    const done = (code) => { socket.destroy(); process.exit(code); };
+    socket.once("connect", () => done(0));
+    socket.once("error", () => done(1));
+    setTimeout(() => done(1), 1000);
+  ' "$HOST" "$PORT"
+}
+
+# True only when the listener speaks the adapter's /api/info (same password),
+# so an unrelated HTTP server on the port is not mistaken for the adapter.
+adapter_answers() {
+  curl -fsS -u "opencode:$PASSWORD" "$SERVER_URL/api/info" 2>/dev/null | grep -q '"capabilities"'
+}
+
 cleanup() {
   status=$?
   trap - EXIT INT TERM
@@ -68,33 +125,42 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-PASSWORD="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')"
-OPENCODE_SERVER_PASSWORD="$PASSWORD" \
-OCDROID_DEBUG_LOG="${OCDROID_DEBUG_LOG:-$PROFILE_ROOT/http.log}" \
-  "$ROOT_DIR/bin/opencode-droid" serve \
-  --hostname "$HOST" \
-  --port "$PORT" \
-  --directory "$WORKSPACE" \
-  >"$ADAPTER_LOG" 2>&1 &
-ADAPTER_PID=$!
+if port_in_use; then
+  if adapter_answers; then
+    echo "Reusing the adapter already listening at $SERVER_URL"
+  else
+    echo "Port $PORT on $HOST is already in use by another process (not this adapter)." >&2
+    echo "Stop it, or pick another port with OCDROID_PORT=..." >&2
+    exit 1
+  fi
+else
+  OPENCODE_SERVER_PASSWORD="$PASSWORD" \
+  OCDROID_DEBUG_LOG="${OCDROID_DEBUG_LOG:-$PROFILE_ROOT/http.log}" \
+    "$ROOT_DIR/bin/opencode-droid" serve \
+    --hostname "$HOST" \
+    --port "$PORT" \
+    --directory "$WORKSPACE" \
+    >"$ADAPTER_LOG" 2>&1 &
+  ADAPTER_PID=$!
 
-ready=0
-for ((attempt = 0; attempt < 150; attempt++)); do
-  if ! kill -0 "$ADAPTER_PID" 2>/dev/null; then
-    echo "Adapter exited before becoming ready; last log lines:" >&2
+  ready=0
+  for ((attempt = 0; attempt < 150; attempt++)); do
+    if ! kill -0 "$ADAPTER_PID" 2>/dev/null; then
+      echo "Adapter exited before becoming ready; last log lines:" >&2
+      tail -n 50 "$ADAPTER_LOG" >&2 || true
+      exit 1
+    fi
+    if adapter_answers; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "Adapter did not become ready at $SERVER_URL; last log lines:" >&2
     tail -n 50 "$ADAPTER_LOG" >&2 || true
     exit 1
   fi
-  if curl -fsS -u "opencode:$PASSWORD" "$SERVER_URL/api/info" >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 0.1
-done
-if [[ "$ready" -ne 1 ]]; then
-  echo "Adapter did not become ready at $SERVER_URL; last log lines:" >&2
-  tail -n 50 "$ADAPTER_LOG" >&2 || true
-  exit 1
 fi
 
 echo "Adapter ready at $SERVER_URL (workspace: $WORKSPACE)"
