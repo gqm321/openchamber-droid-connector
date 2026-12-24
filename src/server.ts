@@ -38,6 +38,8 @@ import { createInteractiveRoutes } from "./v2/routes-interactive.js";
 import { createWorkspaceRoutes, type WorkspaceRoutesHandler } from "./v2/routes-workspace.js";
 import { createPtyRoutes } from "./v2/routes-pty.js";
 import { createPtyUpgradeHandler } from "./v2/pty-ws.js";
+import { ClientMcpHub } from "./v2/client-mcp.js";
+import { createClientMcpRoutes, createClientMcpUpgradeHandler } from "./v2/routes-client-mcp.js";
 import type { V2Envelope } from "./v2/types.js";
 import type { OCEvent, OCModelRef, OCPromptBody, OCSession } from "./types.js";
 
@@ -124,6 +126,7 @@ export class AdapterServer {
   private ctx: ReturnType<typeof createV2Context>;
   private v2Router: V2Router;
   private workspaceRoutes: WorkspaceRoutesHandler | undefined;
+  private readonly clientMcp: ClientMcpHub;
   /** Raw sockets handed to upgrade handlers, so stop() can reclaim them. */
   private readonly upgradeSockets = new Set<Duplex>();
   private catalogPromise: Promise<Catalog> | undefined;
@@ -210,6 +213,21 @@ export class AdapterServer {
 
     this.sessions.setCapabilitiesNotifier((dir) => capabilities.notifyDirectoryUpdated(dir));
 
+    this.clientMcp = new ClientMcpHub({
+      version: process.env.OCDROID_V2_VERSION?.trim() || "2.6.6",
+      emitStatusChanged: (directory, serverName) => {
+        const event: V2Envelope = {
+          id: `evt_${randomUUID().replaceAll("-", "")}`,
+          created: Date.now(),
+          type: "mcp.status.changed",
+          location: { directory },
+          data: { server: serverName },
+        };
+        this.fanoutV2(directory, event);
+      },
+    });
+    this.sessions.setClientMcpBridge((binding) => this.clientMcp.registerSessionBridge(binding));
+
     this.ctx = createV2Context({
       defaultDirectory: options.defaultDirectory,
       // The real URL is only known after listen(); start() refreshes it.
@@ -233,8 +251,12 @@ export class AdapterServer {
       createInteractiveRoutes(ctx),
       (this.workspaceRoutes = createWorkspaceRoutes(ctx, { worktrees })),
       createPtyRoutes(ctx),
+      createClientMcpRoutes(ctx, this.clientMcp),
     );
-    ctx.upgradeHandlers.push(createPtyUpgradeHandler(ctx));
+    ctx.upgradeHandlers.push(
+      createPtyUpgradeHandler(ctx),
+      createClientMcpUpgradeHandler(ctx, this.clientMcp),
+    );
     this.v2Router = createV2Router(ctx);
 
     this.server = createServer((req, res) => void this.route(req, res));
@@ -298,6 +320,7 @@ export class AdapterServer {
       }
     }
     this.upgradeSockets.clear();
+    await this.clientMcp.close();
     await this.sessions.disposeAll();
     await stopDaemon();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));

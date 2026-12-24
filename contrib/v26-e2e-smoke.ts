@@ -124,6 +124,9 @@ class ScriptedSessionManager implements SessionManagerLike {
 
   setEffortResolver(): void {}
   setContextLimitRecorder(): void {}
+  setPermissionStore(): void {}
+  setCapabilitiesNotifier(): void {}
+  setClientMcpBridge(): void {}
   async disposeAll(): Promise<void> {
     this.map.clear();
   }

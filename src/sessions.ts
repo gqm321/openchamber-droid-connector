@@ -295,6 +295,8 @@ export interface ManagedSession {
   pendingDeliveries?: PendingDelivery[] | undefined;
   /** Aggregate thinking tokens already attributed from Droid's running totals. */
   reasoningSeen?: number;
+  /** Cleans up the session's loopback OpenCode Desktop client-mcp bridge token. */
+  cleanupDesktopMcp?: (() => void) | undefined;
 }
 
 /** A prompt accepted without starting the agent; delivered on the next run. */
@@ -327,6 +329,12 @@ export class SessionManager {
   private recordContextLimit: ContextLimitRecorder | undefined;
   private permissionStore: PermissionStore | undefined;
   private notifyCapabilities: ((directory: string) => void) | undefined;
+  private clientMcpBridge:
+    | ((binding: {
+        directory: string;
+        getPublicSessionId: () => string;
+      }) => Promise<{ config: DroidMcpServerConfig; unregister: () => void } | undefined>)
+    | undefined;
 
   constructor(
     private emit: EventSink,
@@ -447,7 +455,7 @@ export class SessionManager {
       preloadToolIds.push("mcp:niubash");
     }
     const disabledToolIds = envList("OCDROID_DISABLED_TOOLS");
-    const mcpServers = await this.pluginServers(holder, directory);
+    const { servers: mcpServers, cleanup: cleanupDesktopMcp } = await this.sessionMcpServers(holder, directory);
     const level = autonomy();
     const baseOptions = {
       cwd: directory,
@@ -462,19 +470,24 @@ export class SessionManager {
     };
     const daemon = await getDaemon();
     let droid: DroidSession;
-    if (preloadToolIds.length > 0) {
-      try {
-        droid = await daemon.sessions.create({ ...baseOptions, preloadToolIds });
-      } catch (err) {
-        if (process.env.OCDROID_PRELOAD_STRICT === "1") throw err;
-        console.error(
-          `[droid] preloadToolIds (${preloadToolIds.join(", ")}) failed, retrying without preload:`,
-          err instanceof Error ? err.message : err,
-        );
+    try {
+      if (preloadToolIds.length > 0) {
+        try {
+          droid = await daemon.sessions.create({ ...baseOptions, preloadToolIds });
+        } catch (err) {
+          if (process.env.OCDROID_PRELOAD_STRICT === "1") throw err;
+          console.error(
+            `[droid] preloadToolIds (${preloadToolIds.join(", ")}) failed, retrying without preload:`,
+            err instanceof Error ? err.message : err,
+          );
+          droid = await daemon.sessions.create(baseOptions);
+        }
+      } else {
         droid = await daemon.sessions.create(baseOptions);
       }
-    } else {
-      droid = await daemon.sessions.create(baseOptions);
+    } catch (err) {
+      cleanupDesktopMcp?.();
+      throw err;
     }
     if (typeof title === "string" && title.trim() !== "" && title !== "New session") {
       await daemon.sessions.rename(droid.id, title).catch(() => undefined);
@@ -504,6 +517,7 @@ export class SessionManager {
       dormant: false,
       turnDone: undefined,
       reasoningSeen: 0,
+      cleanupDesktopMcp,
     };
     holder.s = managed;
     await this.configure(droid);
@@ -520,17 +534,41 @@ export class SessionManager {
     return info;
   }
 
-  /** OpenChamber's own tools (and any other OpenCode plugin tools), served to this session's Droid. */
-  private async pluginServers(holder: { s?: ManagedSession | undefined }, directory: string): Promise<DroidMcpServerConfig[]> {
+  /**
+   * Session-scoped MCP servers handed to Droid at create/resume: OpenChamber's
+   * plugin tools plus the loopback bridge for OpenCode Desktop (Rune) client tools.
+   */
+  private async sessionMcpServers(
+    holder: { s?: ManagedSession | undefined },
+    directory: string,
+  ): Promise<{ servers: DroidMcpServerConfig[]; cleanup?: (() => void) | undefined }> {
+    const servers: DroidMcpServerConfig[] = [];
     const plugins = await loadPluginTools(this.defaultDirectory ?? directory);
-    const server = buildPluginServer(plugins, {
+    const pluginServer = buildPluginServer(plugins, {
       sessionID: () => holder.s?.info.id ?? "",
       directory,
       messageID: () => holder.s?.turn?.message.id ?? "",
       agent: () => holder.s?.agentMode ?? getAgentName(),
       signal: () => holder.s?.turnAbort?.signal ?? new AbortController().signal,
     });
-    return server === undefined ? [] : [server];
+    if (pluginServer !== undefined) servers.push(pluginServer);
+
+    let cleanup: (() => void) | undefined;
+    if (this.clientMcpBridge !== undefined) {
+      const bridge = await this.clientMcpBridge({
+        directory,
+        getPublicSessionId: () => {
+          const id = holder.s?.info.id;
+          if (id === undefined || id === "") return "";
+          return this.getPublicId(id) ?? id;
+        },
+      });
+      if (bridge !== undefined) {
+        servers.push(bridge.config);
+        cleanup = bridge.unregister;
+      }
+    }
+    return { servers, cleanup };
   }
 
   /**
@@ -718,11 +756,20 @@ export class SessionManager {
     if (s.droid !== undefined) return s.droid;
     const holder = { s };
     const daemon = await getDaemon();
-    const droid = await daemon.sessions.resume(s.droidSessionId, {
-      permissionHandler: (p) => this.onPermission(holder.s, p),
-      askUserHandler: (p) => this.onAskUser(holder.s, p),
-      mcpServers: await this.pluginServers(holder, s.info.directory),
-    });
+    s.cleanupDesktopMcp?.();
+    const { servers: mcpServers, cleanup } = await this.sessionMcpServers(holder, s.info.directory);
+    let droid: DroidSession;
+    try {
+      droid = await daemon.sessions.resume(s.droidSessionId, {
+        permissionHandler: (p) => this.onPermission(holder.s, p),
+        askUserHandler: (p) => this.onAskUser(holder.s, p),
+        mcpServers,
+      });
+    } catch (err) {
+      cleanup?.();
+      throw err;
+    }
+    s.cleanupDesktopMcp = cleanup;
     this.watchUsage(s, droid);
     s.droid = droid;
     s.dormant = false;
@@ -761,6 +808,8 @@ export class SessionManager {
     this.sessions.delete(sessionId);
     this.emit(s.info.directory, { type: "session.deleted", properties: { info: s.info } });
     this.cancelPending(s);
+    s.cleanupDesktopMcp?.();
+    s.cleanupDesktopMcp = undefined;
     if (s.droid !== undefined) await s.droid.close().catch(() => undefined);
     removeDroidSessionFiles(s.droidSessionId, s.info.directory);
     this.store.remove(sessionId);
@@ -896,6 +945,10 @@ export class SessionManager {
   }
 
   async disposeAll(): Promise<void> {
+    for (const s of this.sessions.values()) {
+      s.cleanupDesktopMcp?.();
+      s.cleanupDesktopMcp = undefined;
+    }
     await Promise.all([...this.sessions.values()].map((s) => (s.droid !== undefined ? s.droid.close().catch(() => undefined) : undefined)));
     this.sessions.clear();
   }
@@ -955,6 +1008,15 @@ export class SessionManager {
 
   setCapabilitiesNotifier(fn: (directory: string) => void): void {
     this.notifyCapabilities = fn;
+  }
+
+  setClientMcpBridge(
+    fn: (binding: {
+      directory: string;
+      getPublicSessionId: () => string;
+    }) => Promise<{ config: DroidMcpServerConfig; unregister: () => void } | undefined>,
+  ): void {
+    this.clientMcpBridge = fn;
   }
 
   private notifyCapabilitiesReady(directory: string): void {

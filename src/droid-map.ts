@@ -216,6 +216,31 @@ export function toolMetadata(tool: string, output: string, input?: Json): Json {
 
 /** Droid names an MCP server's tool `<server>___<tool>`; plugin tools are served by the `openchamber` server. */
 export const PLUGIN_TOOL_PREFIX = "openchamber___";
+/** OpenCode Desktop (Rune) client-hosted MCP tools bridged through the adapter. */
+export const DESKTOP_TOOL_PREFIX = "opencode_desktop___";
+
+function desktopToolTitle(tool: string, input: Json): string {
+  switch (tool) {
+    case "browser_open":
+    case "browser_navigate":
+      return shorten(str(input.url) ?? tool);
+    case "browser_evaluate":
+      return shorten(str(input.expression) ?? str(input.script) ?? tool);
+    case "browser_cdp":
+      return shorten(str(input.method) ?? tool);
+    case "browser_file":
+      return shorten(str(input.fileID) ?? str(input.id) ?? tool);
+    case "browser_focus":
+    case "browser_close":
+    case "browser_snapshot":
+    case "browser_screenshot":
+    case "browser_highlight":
+    case "browser_files":
+      return shorten(str(input.tabID) ?? tool);
+    default:
+      return str(input.action) ?? tool;
+  }
+}
 
 export function isNiubashExecTool(name: string | undefined): boolean {
   return name === "niubash___niu_exec" || name === "niubash__niu_exec" || name === "mcp:niubash/niu_exec";
@@ -355,6 +380,10 @@ export function mapTool(name: string, input: Json): MappedTool {
       if (name.startsWith(PLUGIN_TOOL_PREFIX) && name.length > PLUGIN_TOOL_PREFIX.length) {
         const plugin = name.slice(PLUGIN_TOOL_PREFIX.length);
         return { tool: plugin, input: { ...input }, title: str(input.action) ?? plugin };
+      }
+      if (name.startsWith(DESKTOP_TOOL_PREFIX) && name.length > DESKTOP_TOOL_PREFIX.length) {
+        const desktop = name.slice(DESKTOP_TOOL_PREFIX.length);
+        return { tool: desktop, input: { ...input }, title: desktopToolTitle(desktop, input) };
       }
       return { tool: name.toLowerCase(), input: { ...input }, title: name };
     }

@@ -201,6 +201,20 @@
   - 有会话时通过 Droid daemon `skills.list` / `mcp.listServers` 查询；无会话或查询失败时降级：Skills 扫描 `.factory/skills/*/SKILL.md`（项目 > 全局 > 插件，按 name 去重），MCP 从 `mcp.getConfig()` 映射。
   - `/api/experimental/mcp/:server/(connect|disconnect)` 通过 `mcp.toggleServer` 切换并推送 `mcp.status.changed`；会话就绪时 best-effort 触发 `skill.updated` / `mcp.status.changed` 通知。
 
+### 3.10 OpenCode Desktop（Rune）`client-mcp` 桥接
+
+- **路由与鉴权**（`src/v2/routes-client-mcp.ts` + `src/v2/router.ts`）：
+  - `POST /api/experimental/client-mcp/token?name=...&location[directory]=...`：要求 `x-opencode-ticket: 1`（否则 403），`name` 需匹配 `/^[a-zA-Z0-9_-]+$/`（否则 400），签发 60s 单次票据，scope 绑定 `(normalizedDirectory, name)`。
+  - `GET /api/experimental/client-mcp?name=...&location[directory]=...&ticket=...`（WS 升级）：支持单次票据或 Basic Auth；普通 HTTP GET 返回 400。
+  - 环境变量 `OCDROID_CLIENT_MCP=0` 可关闭该桥接（token/upgrade 返回 501）。
+- **桥接与会话隔离**（`src/v2/client-mcp.ts` + `src/sessions.ts` + `src/server.ts`）：
+  - 不使用 `daemon.mcp.addServer` / `removeServer`（会写入持久化用户 `mcp.json`），改为每会话注册一个本机回环 Streamable HTTP MCP 端点（`http://127.0.0.1:<port>/mcp/<token>`，server 名 `opencode_desktop`，`oauth: false`）。
+  - 透传 Rune 原始 JSON Schema `inputSchema` 与 `CallToolResult`（保留 `image` 等内容块）；仅在 Rune 未显式指定 `readOnlyHint` 时为 `browser_tabs` / `browser_snapshot` / `browser_screenshot` / `browser_files` / `browser_file` 默认补 `readOnlyHint: true`。
+  - 每次 `tools/call` 自动注入 `_meta["ai.opencode/sessionID"]`（懒解析为 canonical `publicId`，保证与 REST/SSE 一致）。
+  - 连接/断开/收到 Rune `notifications/tools/list_changed` 时刷新缓存，向 HTTP MCP SSE 流推送 `notifications/tools/list_changed`，并广播 `mcp.status.changed`。
+  - `src/droid-map.ts` 将 `opencode_desktop___<tool>` 解包为 `<tool>` 并为 `browser_*` 生成可读标题。
+- **实测与待验证项**：已真机验证 Rune 桌面端连接后浏览器工具与动态 `notifications/tools/list_changed` 可在 Droid 会话内生效（实测目录中除 `browser_*` 外还会按 Rune 端状态暴露 `knobs_*`、`settings_*`、`open_file`、`open_diff`、`open_terminal` 等，且 `browser_file`/`browser_files` 会动态上下线）。`browser_open` 在隔离/远端场景下是否依赖 `/api/experimental/browser/tunnel` 仍待单独验证。
+
 ---
 
 ## 4. 各子系统维护要点

@@ -62,6 +62,7 @@ const TRACK_PREFIXES = [
   "/api/skill",
   "/api/mcp",
   "/api/experimental/mcp",
+  "/api/experimental/client-mcp",
   "/api/plugin",
   "/api/reference",
   "/api/integration",
