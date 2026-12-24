@@ -18,6 +18,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { resolve } from "node:path";
 import type { OCPermissionRequest } from "../types.js";
 import { BlobError, MAX_BLOB_BYTES, type BlobStore } from "./blobs.js";
 import { FormBridge, type ReplyResult } from "./forms.js";
@@ -162,7 +163,7 @@ export function createInteractiveRoutes(ctx: V2Context): V2SubRouter {
   const registry = new ApiPermissionRegistry();
 
   return async (req, res, url, path, method, directory) => {
-    if (await topPermissionRoutes(ctx, registry, res, path, method, directory)) return true;
+    if (await topPermissionRoutes(ctx, registry, req, res, url, path, method, directory)) return true;
     if (path === "/api/form" && method === "GET") {
       ctx.sendJson(res, 200, {
         location: { directory },
@@ -182,7 +183,9 @@ export function createInteractiveRoutes(ctx: V2Context): V2SubRouter {
 async function topPermissionRoutes(
   ctx: V2Context,
   registry: ApiPermissionRegistry,
+  req: IncomingMessage,
   res: ServerResponse,
+  url: URL,
   path: string,
   method: string,
   directory: string,
@@ -192,18 +195,54 @@ async function topPermissionRoutes(
     return true;
   }
   if (path === "/api/permission/saved" && method === "GET") {
-    // The adapter has no cross-project saved-permission store yet.
-    ctx.sendJson(res, 200, { data: [] });
+    const projectID = url.searchParams.get("projectID") ?? resolve(directory);
+    const data = ctx.permissions !== undefined ? ctx.permissions.list(projectID) : [];
+    ctx.sendJson(res, 200, { data });
     return true;
   }
   const saved = path.match(/^\/api\/permission\/saved\/([^/]+)$/);
   if (saved === null) return false;
   const id = decodeURIComponent(saved[1]!);
   if (method === "PATCH") {
-    sendTagged(ctx, res, 404, "PermissionSavedNotFoundError", `saved permission not found: ${id}`, { id });
+    const body = await readJson(ctx, req);
+    if (body === undefined || body === null || typeof body !== "object" || Array.isArray(body)) {
+      ctx.sendError(res, 400, "InvalidRequestError", "request body must be a JSON object");
+      return true;
+    }
+    const record = body as Record<string, unknown>;
+    const patch: { action?: string | null; resource?: string | null } = {};
+    for (const key of Object.keys(record)) {
+      if (key !== "action" && key !== "resource") {
+        ctx.sendError(res, 400, "InvalidRequestError", `unknown field: ${key}`);
+        return true;
+      }
+    }
+    if ("action" in record) {
+      const v = record.action;
+      if (v !== null && typeof v !== "string") {
+        ctx.sendError(res, 400, "InvalidRequestError", "action must be a string or null");
+        return true;
+      }
+      patch.action = v as string | null;
+    }
+    if ("resource" in record) {
+      const v = record.resource;
+      if (v !== null && typeof v !== "string") {
+        ctx.sendError(res, 400, "InvalidRequestError", "resource must be a string or null");
+        return true;
+      }
+      patch.resource = v as string | null;
+    }
+    const updated = ctx.permissions?.update(id, patch);
+    if (updated === undefined) {
+      sendTagged(ctx, res, 404, "PermissionSavedNotFoundError", `saved permission not found: ${id}`, { id });
+      return true;
+    }
+    ctx.sendJson(res, 200, { data: updated });
     return true;
   }
   if (method === "DELETE") {
+    ctx.permissions?.delete(id);
     ctx.sendEmpty(res, 204);
     return true;
   }

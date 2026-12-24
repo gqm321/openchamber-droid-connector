@@ -31,8 +31,9 @@
 
 - [SSE-EVENTS.md](./SSE-EVENTS.md) 仍写 `durable.version` 固定为 1；当前源码与 OpenAPI 定义了五类
   version 2 事件（见 §3.3）。
-- [RUNE-TESTING.md](./RUNE-TESTING.md) 的验收清单仍包含权限 “Always”；Rune Desktop 2.6.6 的权限卡
-  实际只有“允许一次/拒绝”（Always 未在 UI 提供）。
+- [RUNE-TESTING.md](./RUNE-TESTING.md) 的验收清单仍包含权限 “Always”；Rune Desktop 2.6.6 权限卡是否展示“始终允许”取决于
+  `Permission.Request.save`（可保存模式）是否非空：`save` 为空时仅“允许一次/拒绝”，`save` 非空时 UI 可展示“始终允许”。
+  本适配器现对 `bash`（`niubash___niu_exec`）按指令级规则下发 `save`，并在本地持久化审批规则（见 §3.5）。
 
 发现新的偏差时：先在此登记，再决定是更新原始资料还是仅以本文件说明。
 
@@ -84,6 +85,7 @@
 | `pty-manager.ts` / `pty-ws.ts` | 环形缓冲、快照、单控制者、`input_protocol` 帧协议；`pty-ws.ts` 导出 WS upgrade handler |
 | `workspace-fs.ts` / `workspace-vcs.ts` / `worktree.ts` | 工作区文件、git、worktree 实现 |
 | `forms.ts` / `blobs.ts` / `usage.ts` | 表单桥、附件 Blob 存储、上下文/配额计算 |
+| `capabilities.ts` | Skills/MCP 适配（会话态查询 + 冷启动降级） |
 
 ### 2.3 V1 核心层
 
@@ -92,6 +94,8 @@
 - `src/session-store.ts`：`sessions.json` 注册表（metadata、aliases、publicId、pending 投递）
   与 Droid JSONL/settings 解析。
 - `src/droid-map.ts`：Droid 消息/工具/历史 → OpenCode 结构；`parseDroidSessionFile` 是重启后历史的唯一来源。
+- `src/shell-rules.ts`：bash 复合命令拆分/模式推导/规则匹配（`matchesSavedCommand` 仅在全部子命令被规则覆盖时放行）。
+- `src/permission-store.ts`：本地权限规则库（`permissions-saved.json`，项目作用域 + `global`）。
 - `src/v2.ts`：**旧的** v2 翻译层（与 openchamber-mcode 的共享历史），新功能一律进 `src/v2/`；
   只有在维护旧 OpenChamber 2.0.4 兼容时才动它，并注意文件头的 mcode 同步说明。
 - `dist/`：`npm run build` 的产物。`package.json` 的 bin 直接指向 `dist/cli.js`；而 `bin/opencode-droid`
@@ -182,6 +186,20 @@
 - 所有成功响应必须通过 `toV2*` 生成并满足 OpenAPI 的 `required`/`additionalProperties:false`；
   不要直接把内部对象 `sendJson` 出去。
 - 错误统一 `{"_tag": "...", "message": "..."}`（见 API-CONTRACT §0.1），不要泄漏堆栈或内部字段。
+
+### 3.9 niubash 指令级权限、输出映射与 Skills/MCP 同步
+
+- **`niu_exec` → `bash` 映射与输出解包**（`src/droid-map.ts`）：
+  - `niubash___niu_exec` / `niubash__niu_exec` / `mcp:niubash/niu_exec` 统一映射为 OpenCode `bash` 工具（保留 `command`/`description`/`title`）；`niubash___niu_job_status` 等其他 MCP 工具保持原样。
+  - `formatToolOutput(...)` 将 `niu_exec` 的 JSON 输出解包为可读文本：前台模式取 `output`，按需追加 `[exit N]`/`[timed out]`/`[truncated <outputFile>]`；后台模式无 `output` 时生成简洁 job 摘要。`parseDroidSessionFile()` 历史回放与实时 `onToolResult` 均走同一解包路径。
+  - `Skill` 工具映射为 `tool: "skill"`，并在 metadata/input 中保留 `name`（来自 `skill`/`name`）。
+- **指令级审批规则（`permissions-saved.json`）**：
+  - `src/permission-store.ts`（`PermissionStore`）将规则持久化到 `OCDROID_STATE_DIR/permissions-saved.json`（默认 `~/.config/openchamber-droid-connector/`），规则形状严格为 `PermissionSaved.Info`（`id/projectID/action/resource/time`）。
+  - `src/sessions.ts` 对 niubash 命令（直调与 `Script` 嵌套 `details.calls[]`）做命令拆分/模式推导（`src/shell-rules.ts`）。命中已保存 `bash` 规则时自动 `ProceedOnce`（不弹窗）；否则弹审批并下发 `save`（指令级模式，如 `git status *`）。用户选择“始终允许”时仅写本地规则并向 Droid 回复 `ProceedOnce`（不发送 `ProceedAlwaysTools`，避免 Droid 侧粒度漂移）。
+  - 非 shell MCP 工具的“始终允许”按 Droid 实际提供的 outcome 选择（`ProceedAlways` → `ProceedAlwaysTools` → `ProceedAlwaysServer` → 回退 `ProceedOnce`）。
+- **Skills/MCP 实时同步与冷启动降级**（`src/v2/capabilities.ts` + `src/server.ts`）：
+  - 有会话时通过 Droid daemon `skills.list` / `mcp.listServers` 查询；无会话或查询失败时降级：Skills 扫描 `.factory/skills/*/SKILL.md`（项目 > 全局 > 插件，按 name 去重），MCP 从 `mcp.getConfig()` 映射。
+  - `/api/experimental/mcp/:server/(connect|disconnect)` 通过 `mcp.toggleServer` 切换并推送 `mcp.status.changed`；会话就绪时 best-effort 触发 `skill.updated` / `mcp.status.changed` 通知。
 
 ---
 

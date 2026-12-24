@@ -38,6 +38,7 @@ import {
 import {
   directoryOf,
   type BlobStoreLike,
+  type CapabilitiesServiceLike,
   type FormBridgeLike,
   type ManagedSessionLike,
   type PtyManagerLike,
@@ -470,7 +471,12 @@ interface Harness {
 }
 
 async function startHarness(
-  opts: { withSetAgent?: boolean; withDurableAlias?: boolean; reuse?: { manager: SessionManagerLike; state: MockState } } = {},
+  opts: {
+    withSetAgent?: boolean;
+    withDurableAlias?: boolean;
+    reuse?: { manager: SessionManagerLike; state: MockState };
+    capabilities?: CapabilitiesServiceLike;
+  } = {},
 ): Promise<Harness> {
   const defaultDir = process.cwd();
   const { manager, state } = opts.reuse ?? makeManager(opts.withSetAgent !== false, opts.withDurableAlias === true);
@@ -490,6 +496,7 @@ async function startHarness(
     blobs: makeBlobs(state),
     worktrees: makeWorktrees(),
     ptys: {} as PtyManagerLike,
+    ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
   });
   ctx.subRouters.push(createBootstrapRoutes(ctx), createSessionRoutes(ctx));
   const router = createV2Router(ctx);
@@ -1773,6 +1780,65 @@ async function testSessionStoreAliasPersistence(): Promise<void> {
   }
 }
 
+async function testBootstrapCapabilities(): Promise<void> {
+  console.log("\n— bootstrap capabilities —");
+  const capabilities: CapabilitiesServiceLike = {
+    async listSkills(_directory: string) {
+      return [
+        {
+          id: "skill_1",
+          name: "My Skill",
+          path: "C:/skills/my-skill/SKILL.md",
+          content: "# hi",
+          description: "desc",
+          autoinvoke: true,
+        },
+      ];
+    },
+    async listMcpServers(_directory: string) {
+      return [
+        { name: "niubash", status: { status: "connected" as const }, title: "Niu Bash" },
+        { name: "broken", status: { status: "failed" as const, error: "boom" } },
+      ];
+    },
+    async setMcpServerEnabled(_directory: string, serverName: string, _enabled: boolean) {
+      if (serverName === "niubash") return "ok";
+      return "not_found";
+    },
+    notifyDirectoryUpdated() {},
+  };
+
+  const h = await startHarness({ capabilities });
+  try {
+    const skills = await h.request("GET", "/api/skill");
+    ok("GET /api/skill 200 with capabilities", skills.status === 200 && wrapperV1(skills.json) !== undefined);
+    const skillData = (skills.json as { data: unknown[] }).data;
+    ok("skill list non-empty", Array.isArray(skillData) && skillData.length > 0);
+    ok("skill items validate Skill.Info", skillData.every((s) => schema("Skill.Info", s)));
+
+    const mcp = await h.request("GET", "/api/mcp");
+    ok("GET /api/mcp 200 with capabilities", mcp.status === 200 && wrapperV1(mcp.json) !== undefined);
+    const mcpData = (mcp.json as { data: unknown[] }).data;
+    ok("mcp list non-empty", Array.isArray(mcpData) && mcpData.length > 0);
+    ok("mcp items validate Mcp.Server", mcpData.every((s) => schema("Mcp.Server", s)));
+
+    const connect = await h.request("POST", "/api/experimental/mcp/niubash/connect");
+    ok("POST /api/experimental/mcp/niubash/connect 204", connect.status === 204 && connect.text === "");
+
+    const disconnect = await h.request("POST", "/api/experimental/mcp/niubash/disconnect");
+    ok("POST /api/experimental/mcp/niubash/disconnect 204", disconnect.status === 204 && disconnect.text === "");
+
+    const missing = await h.request("POST", "/api/experimental/mcp/nope/connect");
+    ok("POST /api/experimental/mcp/nope/connect 404", missing.status === 404);
+    ok("missing MCP error schema", schema("McpServerNotFoundErrorEncoded", missing.json));
+    const missingBody = missing.json as Record<string, unknown>;
+    ok("missing MCP error _tag", missingBody._tag === "McpServerNotFoundError");
+    ok("missing MCP error server field", missingBody.server === "nope");
+  } finally {
+    await h.close();
+  }
+}
+
 async function main(): Promise<void> {
   testSerializers();
 
@@ -1788,6 +1854,7 @@ async function main(): Promise<void> {
   await testInboxRestart();
   await testReasoningFromHistory();
   await testSessionStoreAliasPersistence();
+  await testBootstrapCapabilities();
 
   console.log(`\n${checks} checks, ${failures} failures`);
   if (failures > 0) process.exit(1);

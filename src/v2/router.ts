@@ -61,6 +61,7 @@ const TRACK_PREFIXES = [
   "/api/command",
   "/api/skill",
   "/api/mcp",
+  "/api/experimental/mcp",
   "/api/plugin",
   "/api/reference",
   "/api/integration",
@@ -179,6 +180,8 @@ export interface V2ContextOptions {
   blobs?: BlobStoreLike | undefined;
   worktrees?: WorktreeManagerLike | undefined;
   ptys?: PtyManagerLike | undefined;
+  permissions?: import("./types.js").PermissionStoreLike | undefined;
+  capabilities?: import("./types.js").CapabilitiesServiceLike | undefined;
 }
 
 /**
@@ -205,6 +208,8 @@ export function createV2Context(opts: V2ContextOptions): V2Context {
     blobs: opts.blobs ?? (undefined as unknown as BlobStoreLike),
     worktrees: opts.worktrees ?? (undefined as unknown as WorktreeManagerLike),
     ptys: opts.ptys ?? (undefined as unknown as PtyManagerLike),
+    ...(opts.permissions !== undefined ? { permissions: opts.permissions } : {}),
+    ...(opts.capabilities !== undefined ? { capabilities: opts.capabilities } : {}),
     readJsonBody,
     readRawBody,
     sendJson,

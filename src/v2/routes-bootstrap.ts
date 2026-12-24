@@ -430,16 +430,40 @@ export function createBootstrapRoutes(ctx: V2Context): V2SubRouter {
       return true;
     }
     if (path === "/api/skill" && M === "GET") {
-      ctx.sendJson(res, 200, withLocation([], loc));
+      const skills = ctx.capabilities !== undefined ? await ctx.capabilities.listSkills(loc) : [];
+      ctx.sendJson(res, 200, withLocation(skills, loc));
       return true;
     }
     if (path === "/api/mcp" && M === "GET") {
-      ctx.sendJson(res, 200, withLocation([], loc));
+      const servers = ctx.capabilities !== undefined ? await ctx.capabilities.listMcpServers(loc) : [];
+      ctx.sendJson(res, 200, withLocation(servers, loc));
       return true;
     }
     if (path === "/api/mcp/resource" && M === "GET") {
       ctx.sendJson(res, 200, withLocation({ resources: [], templates: [] }, loc));
       return true;
+    }
+    const mcpToggle = /^\/api\/experimental\/mcp\/([^/]+)\/(connect|disconnect)$/.exec(path);
+    if (mcpToggle !== null && M === "POST") {
+      const server = decodeSegment(mcpToggle[1] ?? "");
+      const enabled = mcpToggle[2] === "connect";
+      if (ctx.capabilities === undefined) {
+        ctx.sendJson(res, 404, { _tag: "McpServerNotFoundError", server, message: `MCP server not found: ${server}` });
+        return true;
+      }
+      try {
+        const result = await ctx.capabilities.setMcpServerEnabled(loc, server, enabled);
+        if (result === "ok") {
+          ctx.sendEmpty(res, 204);
+          return true;
+        }
+        ctx.sendJson(res, 404, { _tag: "McpServerNotFoundError", server, message: `MCP server not found: ${server}` });
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.sendError(res, 500, V2_ERROR_TAGS.unknown, msg);
+        return true;
+      }
     }
     if (path === "/api/plugin" && M === "GET") {
       ctx.sendJson(res, 200, withLocation([], loc));

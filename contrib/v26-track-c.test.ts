@@ -14,7 +14,7 @@
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
 import {
@@ -22,9 +22,11 @@ import {
   assertMatchesSchema,
 } from "./v26-contract-harness.js";
 import { createV2Context, createV2Router, type V2Context } from "../src/v2/router.js";
-import { directoryOf, type SessionManagerLike, type V2FileAttachment } from "../src/v2/types.js";import { BlobError, BlobStore, MAX_BLOB_BYTES, sniffMime } from "../src/v2/blobs.js";
+import { directoryOf, type SessionManagerLike, type V2FileAttachment } from "../src/v2/types.js";
+import { BlobError, BlobStore, MAX_BLOB_BYTES, sniffMime } from "../src/v2/blobs.js";
 import { FormBridge, PLAN_APPROVAL_HEADER, formIdForRequestId } from "../src/v2/forms.js";
 import { createInteractiveRoutes } from "../src/v2/routes-interactive.js";
+import { PermissionStore } from "../src/permission-store.js";
 import type { OCPermissionRequest, OCQuestionRequest } from "../src/types.js";
 
 let failures = 0;
@@ -188,7 +190,7 @@ interface HttpResult {
   bytes: Buffer;
 }
 
-function buildContext(blobs: BlobStore): V2Context {
+function buildContext(blobs: BlobStore, permissions?: PermissionStore): V2Context {
   const ctx = createV2Context({
     defaultDirectory: DIRECTORY,
     serverUrl: "http://127.0.0.1:0",
@@ -197,6 +199,7 @@ function buildContext(blobs: BlobStore): V2Context {
     getCatalog: async () => ({ providers: [], defaults: {} }),
     forms: new FormBridge(MOCK_SESSIONS),
     blobs,
+    ...(permissions !== undefined ? { permissions } : {}),
   });
   ctx.subRouters.push(createInteractiveRoutes(ctx));
   return ctx;
@@ -805,6 +808,92 @@ async function expectReject(
   }
 }
 
+async function testSavedPermissionsWithStore(): Promise<void> {
+  console.log("\n— Saved permissions (real PermissionStore) —");
+  const stateDir = mkdtempSync(join(tmpdir(), "ocdroid-saved-perms-"));
+  const blobRoot = mkdtempSync(join(tmpdir(), "ocdroid-saved-perms-blobs-"));
+  let server: Server | undefined;
+  try {
+    const permissions = new PermissionStore(stateDir);
+    const projectID = resolve(DIRECTORY);
+    const seeded = permissions.add({ projectID, action: "bash", resource: "/home/u/proj/**/*.sh" });
+
+    const blobs = new BlobStore({ root: blobRoot });
+    const ctx = buildContext(blobs, permissions);
+    server = await serve(ctx);
+
+    const listed = await request(server, "/api/permission/saved");
+    ok("GET /api/permission/saved (default projectID) → 200", listed.status === 200, `${listed.status} ${listed.body.slice(0, 200)}`);
+    const listedBody = jsonOf(listed);
+    ok("saved list returns seeded entry", Array.isArray(listedBody.data) && listedBody.data.length === 1, JSON.stringify(listedBody.data?.length));
+    for (const item of listedBody.data as unknown[]) {
+      expectSchema("PermissionSaved.Info", listed, item);
+    }
+    const foundSeed = (listedBody.data as any[]).find((p) => p.id === seeded.id);
+    ok("default projectID resolves to request directory", foundSeed?.projectID === projectID && foundSeed?.action === "bash", JSON.stringify(foundSeed));
+
+    const listedByProject = await request(server, `/api/permission/saved?projectID=${encodeURIComponent(projectID)}`);
+    ok("GET /api/permission/saved?projectID=... → 200", listedByProject.status === 200, `${listedByProject.status} ${listedByProject.body.slice(0, 200)}`);
+    const listedByProjectBody = jsonOf(listedByProject);
+    for (const item of listedByProjectBody.data as unknown[]) {
+      expectSchema("PermissionSaved.Info", listedByProject, item);
+    }
+    ok("explicit projectID returns the same project entry", (listedByProjectBody.data as any[]).some((p) => p.id === seeded.id), JSON.stringify(listedByProjectBody.data));
+
+    const patched = await request(server, `/api/permission/saved/${seeded.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ action: "read", resource: "/home/u/proj/README.md" }),
+    });
+    ok("PATCH saved existing → 200", patched.status === 200, `${patched.status} ${patched.body.slice(0, 200)}`);
+    const patchedBody = jsonOf(patched);
+    expectSchema("PermissionSaved.Info", patched, patchedBody.data);
+    ok("PATCH updated action/resource", patchedBody.data?.action === "read" && patchedBody.data?.resource === "/home/u/proj/README.md", JSON.stringify(patchedBody.data));
+    ok("PATCH preserved id", patchedBody.data?.id === seeded.id, JSON.stringify(patchedBody.data?.id));
+
+    const patchMissing = await request(server, "/api/permission/saved/psv_missing", {
+      method: "PATCH",
+      body: JSON.stringify({ action: "bash" }),
+    });
+    ok("PATCH missing saved → 404", patchMissing.status === 404, `${patchMissing.status} ${patchMissing.body.slice(0, 200)}`);
+    expectSchema("PermissionSavedNotFoundErrorEncoded", patchMissing);
+
+    const patchBadJson = await request(server, `/api/permission/saved/${seeded.id}`, {
+      method: "PATCH",
+      body: "{",
+      headers: { "content-type": "application/json" },
+    });
+    ok("PATCH invalid JSON → 400", patchBadJson.status === 400, `${patchBadJson.status} ${patchBadJson.body.slice(0, 200)}`);
+    expectSchema("InvalidRequestErrorEncoded", patchBadJson);
+
+    const patchBadType = await request(server, `/api/permission/saved/${seeded.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ action: 123 }),
+    });
+    ok("PATCH invalid field type → 400", patchBadType.status === 400, `${patchBadType.status} ${patchBadType.body.slice(0, 200)}`);
+    expectSchema("InvalidRequestErrorEncoded", patchBadType);
+
+    const patchUnknownField = await request(server, `/api/permission/saved/${seeded.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ action: "bash", extra: "nope" }),
+    });
+    ok("PATCH unknown field → 400", patchUnknownField.status === 400, `${patchUnknownField.status} ${patchUnknownField.body.slice(0, 200)}`);
+    expectSchema("InvalidRequestErrorEncoded", patchUnknownField);
+
+    const deleted = await request(server, `/api/permission/saved/${seeded.id}`, { method: "DELETE" });
+    ok("DELETE saved → 204", deleted.status === 204, `${deleted.status} ${deleted.body.slice(0, 200)}`);
+
+    const afterDelete = jsonOf(await request(server, "/api/permission/saved"));
+    ok("deleted entry no longer listed", !(afterDelete.data as any[]).some((p) => p.id === seeded.id), JSON.stringify(afterDelete.data));
+
+    const deleteMissing = await request(server, `/api/permission/saved/${seeded.id}`, { method: "DELETE" });
+    ok("DELETE missing saved still 204 (compat)", deleteMissing.status === 204, `${deleteMissing.status}`);
+  } finally {
+    if (server !== undefined) await stop(server);
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(blobRoot, { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------------
 
 async function main(): Promise<void> {
@@ -824,6 +913,8 @@ async function main(): Promise<void> {
 
     resetMocks();
     await testForms(server, ctx);
+
+    await testSavedPermissionsWithStore();
 
     await testBlobs(server, root);
     await testResolveAttachments();

@@ -567,6 +567,53 @@ export interface PtyManagerLike {
   shutdownAll(): Promise<void>;
 }
 
+export interface V2PermissionSavedInfo {
+  id: string;
+  projectID: string;
+  action: string;
+  resource: string;
+  time: { created: number; updated: number };
+}
+
+export interface PermissionStoreLike {
+  list(projectID?: string): V2PermissionSavedInfo[];
+  activeForProject(projectID: string): V2PermissionSavedInfo[];
+  add(input: { projectID: string; action: string; resource: string }): V2PermissionSavedInfo;
+  update(
+    id: string,
+    patch: { action?: string | null; resource?: string | null },
+  ): V2PermissionSavedInfo | undefined;
+  delete(id: string): boolean;
+}
+
+export interface CapabilitiesServiceLike {
+  listSkills(directory: string): Promise<
+    Array<{
+      id: string;
+      name: string;
+      path: string;
+      content: string;
+      description?: string;
+      autoinvoke?: boolean;
+    }>
+  >;
+  listMcpServers(directory: string): Promise<
+    Array<{
+      name: string;
+      status:
+        | { status: "connected" }
+        | { status: "pending" }
+        | { status: "disabled" }
+        | { status: "failed"; error: string }
+        | { status: "needs_auth"; error: string };
+      title?: string;
+      integrationID?: string;
+    }>
+  >;
+  setMcpServerEnabled(directory: string, serverName: string, enabled: boolean): Promise<"ok" | "not_found">;
+  notifyDirectoryUpdated(directory: string, serverNames?: string[]): void;
+}
+
 // ---------------------------------------------------------------------
 // Auth seams (implemented in auth.ts)
 // ---------------------------------------------------------------------
@@ -634,6 +681,8 @@ export interface V2Context {
   blobs: BlobStoreLike;
   worktrees: WorktreeManagerLike;
   ptys: PtyManagerLike;
+  permissions?: PermissionStoreLike;
+  capabilities?: CapabilitiesServiceLike;
   readJsonBody: (req: IncomingMessage) => Promise<unknown>;
   readRawBody: (req: IncomingMessage, maxBytes?: number) => Promise<Buffer>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;

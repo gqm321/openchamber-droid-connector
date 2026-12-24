@@ -21,7 +21,9 @@ import { buildPluginServer, loadPluginTools } from "./plugins.js";
 import { PROVIDER_ID } from "./catalog.js";
 import { prepareAttachments, type Attachment, type PreparedAttachments } from "./attachments.js";
 import { PLAN_AGENT, getAgentName } from "./agent-name.js";
-import { COMPACTED_FALLBACK_TEXT, userMessageDroidIds, compactionMessages, compactionToolPart, completeCompactionPart, latestCompactionSummary, mapTool, outerScriptId, parseDroidSessionFile, questionsOf, resultText, todosOfPart, toolMetadata } from "./droid-map.js";
+import { COMPACTED_FALLBACK_TEXT, userMessageDroidIds, compactionMessages, compactionToolPart, completeCompactionPart, formatToolOutput, isNiubashExecTool, latestCompactionSummary, mapTool, outerScriptId, parseDroidSessionFile, questionsOf, resultText, todosOfPart, toolMetadata } from "./droid-map.js";
+import { matchesSavedCommand, splitShellCommands, suggestSavePatterns } from "./shell-rules.js";
+import type { PermissionStore } from "./permission-store.js";
 import {
   droidIdFor,
   droidSessionsMtime,
@@ -219,6 +221,8 @@ interface TurnState {
   blocks: Map<string, OCTextPart | OCReasoningPart>;
   /** tool_use id to tool part, for results and permission attribution. */
   tools: Map<string, OCToolPart>;
+  /** tool_use id to original Droid tool name (for output formatting). */
+  rawNames: Map<string, string>;
   /**
    * Droid can run its tools through a `Script` wrapper whose nested calls
    * (Execute, Read, ...) arrive as ordinary tool calls of their own. The
@@ -232,6 +236,10 @@ interface PendingPermission {
   request: OCPermissionRequest;
   options: Array<{ label: string; value: string }>;
   resolve: (outcome: Outcome) => void;
+  managedShellAlways: boolean;
+  projectID: string;
+  saveAction: string;
+  savePatterns: string[];
 }
 
 interface PendingQuestion {
@@ -312,6 +320,8 @@ export class SessionManager {
   private scanAllCache: { mtimeMs: number; at: number } | undefined;
   private resolveEfforts: EffortResolver | undefined;
   private recordContextLimit: ContextLimitRecorder | undefined;
+  private permissionStore: PermissionStore | undefined;
+  private notifyCapabilities: ((directory: string) => void) | undefined;
 
   constructor(
     private emit: EventSink,
@@ -500,6 +510,7 @@ export class SessionManager {
     this.applyModel(managed, droid.settings.modelId);
     this.backfillContextLimit(droid, droid.settings.modelId);
     this.persistMeta(managed);
+    this.notifyCapabilitiesReady(directory);
     return info;
   }
 
@@ -619,7 +630,7 @@ export class SessionManager {
     const assistant = this.newAssistantMessage(s, entry.id);
     const record: OCMessageWithParts = { info: assistant, parts: [] };
     s.messages?.push(record);
-    s.turn = { message: assistant, record, blocks: new Map(), tools: new Map(), scripts: new Map() };
+    s.turn = { message: assistant, record, blocks: new Map(), tools: new Map(), rawNames: new Map(), scripts: new Map() };
     this.emit(s.info.directory, { type: "message.updated", properties: { info: assistant } });
   }
 
@@ -712,6 +723,7 @@ export class SessionManager {
     s.reasoningSeen = sessionFile === undefined ? 0 : (readThinkingUsage(sessionFile) ?? 0);
     this.applyModel(s, droid.settings.modelId);
     this.backfillContextLimit(droid, droid.settings.modelId);
+    this.notifyCapabilitiesReady(s.info.directory);
     return droid;
   }
 
@@ -925,6 +937,23 @@ export class SessionManager {
 
   setContextLimitRecorder(recorder: ContextLimitRecorder): void {
     this.recordContextLimit = recorder;
+  }
+
+  setPermissionStore(store: PermissionStore): void {
+    this.permissionStore = store;
+  }
+
+  setCapabilitiesNotifier(fn: (directory: string) => void): void {
+    this.notifyCapabilities = fn;
+  }
+
+  private notifyCapabilitiesReady(directory: string): void {
+    if (this.notifyCapabilities === undefined) return;
+    try {
+      this.notifyCapabilities(directory);
+    } catch {
+      /* best effort */
+    }
   }
 
   /** opportunistically backfill a model's context window from a live session. */
@@ -1382,7 +1411,7 @@ export class SessionManager {
     const assistant = this.newAssistantMessage(s, parentID);
     const record: OCMessageWithParts = { info: assistant, parts: [] };
     s.messages?.push(record);
-    s.turn = { message: assistant, record, blocks: new Map(), tools: new Map(), scripts: new Map() };
+    s.turn = { message: assistant, record, blocks: new Map(), tools: new Map(), rawNames: new Map(), scripts: new Map() };
     s.turnAbort = new AbortController();
     this.setStatus(s, { type: "busy" });
     this.emit(s.info.directory, { type: "message.updated", properties: { info: assistant } });
@@ -1546,9 +1575,11 @@ export class SessionManager {
   /** Streaming argument snapshots: input grows as Droid parses the call. */
   private onToolDelta(s: ManagedSession, turn: TurnState, toolUse: Json | undefined): void {
     if (toolUse === undefined || typeof toolUse.id !== "string" || toolUse.name === SCRIPT_TOOL) return;
+    const rawName = String(toolUse.name);
+    turn.rawNames.set(toolUse.id, rawName);
     let part = turn.tools.get(toolUse.id);
     const fresh = part === undefined;
-    part ??= this.newToolPart(s, turn, toolUse.id, String(toolUse.name));
+    part ??= this.newToolPart(s, turn, toolUse.id, rawName);
     if (part.state.status !== "pending") return;
     const input = (toolUse.input ?? {}) as Json;
     part.state.raw = JSON.stringify(input);
@@ -1563,6 +1594,7 @@ export class SessionManager {
       turn.scripts.set(callID, { input, nested: known?.nested ?? new Set() });
       return;
     }
+    turn.rawNames.set(callID, droidName);
     const part = turn.tools.get(callID) ?? this.newToolPart(s, turn, callID, droidName);
     const mapped = mapTool(droidName, input);
     part.tool = mapped.tool;
@@ -1585,7 +1617,8 @@ export class SessionManager {
     }
     const part = turn.tools.get(callID);
     if (part === undefined) return;
-    const text = resultText(ev.content);
+    const rawName = turn.rawNames.get(callID);
+    const text = formatToolOutput(rawName, part.tool, resultText(ev.content));
     const start = part.state.status !== "pending" ? part.state.time.start : Date.now();
     const input = part.state.input;
     part.state =
@@ -1596,7 +1629,7 @@ export class SessionManager {
             input,
             output: text,
             title: part.state.status === "running" ? (part.state.title ?? part.tool) : part.tool,
-            metadata: toolMetadata(part.tool, text),
+            metadata: toolMetadata(part.tool, text, input),
             time: { start, end: Date.now() },
           };
     this.emitPart(s, part);
@@ -1632,12 +1665,32 @@ export class SessionManager {
       const p = s.pending.get(requestId);
       if (p === undefined) continue;
       s.pending.delete(requestId);
-      const wanted: Outcome =
-        reply === "once" ? ToolConfirmationOutcome.ProceedOnce : reply === "always" ? ToolConfirmationOutcome.ProceedAlways : ToolConfirmationOutcome.Cancel;
-      const offered = p.options.some((o) => o.value === wanted);
-      // "always" may not be offered for every tool; falling back to once is
-      // safer than silently denying a call the user just approved.
-      const outcome: Outcome = offered ? wanted : reply === "reject" ? ToolConfirmationOutcome.Cancel : ToolConfirmationOutcome.ProceedOnce;
+
+      let outcome: Outcome;
+      if (reply === "reject") {
+        outcome = ToolConfirmationOutcome.Cancel;
+      } else if (reply === "once") {
+        outcome = ToolConfirmationOutcome.ProceedOnce;
+      } else {
+        if (p.managedShellAlways) {
+          for (const pat of p.savePatterns) {
+            this.permissionStore?.add({ projectID: p.projectID, action: p.saveAction, resource: pat });
+          }
+          outcome = ToolConfirmationOutcome.ProceedOnce;
+        } else {
+          const offered = new Set(p.options.map((o) => o.value));
+          if (offered.has(ToolConfirmationOutcome.ProceedAlways)) {
+            outcome = ToolConfirmationOutcome.ProceedAlways;
+          } else if (offered.has(ToolConfirmationOutcome.ProceedAlwaysTools)) {
+            outcome = ToolConfirmationOutcome.ProceedAlwaysTools;
+          } else if (offered.has(ToolConfirmationOutcome.ProceedAlwaysServer)) {
+            outcome = ToolConfirmationOutcome.ProceedAlwaysServer;
+          } else {
+            outcome = ToolConfirmationOutcome.ProceedOnce;
+          }
+        }
+      }
+
       this.emit(s.info.directory, { type: "permission.replied", properties: { sessionID: s.info.id, requestID: requestId, reply } });
       p.resolve(outcome);
       return true;
@@ -1648,22 +1701,81 @@ export class SessionManager {
   private onPermission(s: ManagedSession | undefined, params: unknown): Promise<Outcome> {
     if (s === undefined) return Promise.resolve(ToolConfirmationOutcome.Cancel);
     const p = params as { toolUses?: Json[]; options?: Array<{ label: string; value: string }> };
-    const uses = p.toolUses ?? [];
-    const first = uses[0] as { toolUse?: Json; confirmationType?: string; details?: Json } | undefined;
+    const uses = (p.toolUses ?? []) as Array<{ toolUse?: Json; confirmationType?: string; details?: Json }>;
+    const first = uses[0];
     if (first?.confirmationType === "exit_spec_mode") return this.onPlanApproval(s, first, p.options ?? []);
+
+    const niubash = extractNiubashCommands(uses);
+    if (niubash.allNiubash && niubash.commands.length > 0 && this.permissionStore !== undefined) {
+      const rules = this.permissionStore.activeForProject(s.info.directory);
+      if (niubash.commands.every((cmd) => matchesSavedCommand(cmd, rules, "bash"))) {
+        return Promise.resolve(ToolConfirmationOutcome.ProceedOnce);
+      }
+    }
+
+    const patterns = uses.map((u) => patternOf(u));
+    const options = p.options ?? [];
+    const optionValues = new Set(options.map((o) => o.value));
+    const permission = niubash.allNiubash ? "bash" : allMcpCalls(first?.details) ? "mcp" : permissionName(first?.confirmationType);
+
+    let always: string[] = [];
+    const niubashSaveable =
+      niubash.allNiubash &&
+      niubash.commands.length > 0 &&
+      niubash.commands.every((cmd) => {
+        const split = splitShellCommands(cmd);
+        return !split.ambiguous && split.commands.length > 0;
+      });
+    if (niubash.allNiubash) {
+      if (niubashSaveable) {
+        const merged: string[] = [];
+        const seen = new Set<string>();
+        for (const cmd of niubash.commands) {
+          for (const pat of suggestSavePatterns(cmd)) {
+            if (pat !== "" && !seen.has(pat)) {
+              seen.add(pat);
+              merged.push(pat);
+            }
+          }
+        }
+        always = merged;
+      }
+    } else if (optionValues.has(ToolConfirmationOutcome.ProceedAlwaysTools) || optionValues.has(ToolConfirmationOutcome.ProceedAlwaysServer)) {
+      const names = uses
+        .map((u) => (typeof u.toolUse?.name === "string" ? (u.toolUse.name as string) : ""))
+        .filter((n) => n !== "");
+      const seen = new Set<string>();
+      for (const n of names) {
+        if (!seen.has(n)) {
+          seen.add(n);
+          always.push(n);
+        }
+      }
+    } else if (optionValues.has(ToolConfirmationOutcome.ProceedAlways)) {
+      always = patterns.filter((pat) => pat !== "");
+    }
+
     const request: OCPermissionRequest = {
       id: id("per"),
       sessionID: s.info.id,
-      permission: allMcpCalls(first?.details) ? "mcp" : permissionName(first?.confirmationType),
-      patterns: uses.map((u) => patternOf(u as { toolUse?: Json; details?: Json })),
-      metadata: { confirmationType: first?.confirmationType, details: first?.details, tools: uses.map((u) => (u as { toolUse?: Json }).toolUse?.name) },
-      always: [],
+      permission,
+      patterns,
+      metadata: { confirmationType: first?.confirmationType, details: first?.details, tools: uses.map((u) => u.toolUse?.name) },
+      always,
       ...(typeof first?.toolUse?.id === "string"
         ? { tool: { messageID: s.turn?.message.id ?? "", callID: this.openChamberCallId(s, first.toolUse.id) } }
         : {}),
     };
     return new Promise<Outcome>((resolve) => {
-      s.pending.set(request.id, { request, options: p.options ?? [], resolve });
+      s.pending.set(request.id, {
+        request,
+        options,
+        resolve,
+        managedShellAlways: niubash.allNiubash,
+        projectID: s.info.directory,
+        saveAction: request.permission,
+        savePatterns: request.always,
+      });
       this.emit(s.info.directory, { type: "permission.asked", properties: request });
     });
   }
@@ -1984,15 +2096,73 @@ function allMcpCalls(details: Json | undefined): boolean {
   return (calls as Json[]).every((c) => (c.confirmation as Json | undefined)?.type === "mcp_tool");
 }
 
+export interface ExtractedNiubashCommands {
+  allNiubash: boolean;
+  commands: string[];
+}
+
+/** Extract niubash commands from direct calls or Script-wrapped nested calls. */
+export function extractNiubashCommands(uses: Array<{ toolUse?: Json; details?: Json }>): ExtractedNiubashCommands {
+  let allNiubash = uses.length > 0;
+  const commands: string[] = [];
+
+  for (const u of uses) {
+    const toolName = typeof u.toolUse?.name === "string" ? (u.toolUse.name as string) : undefined;
+    if (isNiubashExecTool(toolName)) {
+      const cmd = (u.toolUse?.input as Json | undefined)?.command;
+      if (typeof cmd === "string") commands.push(cmd);
+      else allNiubash = false;
+      continue;
+    }
+
+    const calls = u.details?.calls;
+    if (Array.isArray(calls) && calls.length > 0) {
+      let sawNiubash = false;
+      for (const rawCall of calls as Json[]) {
+        const callToolName = typeof rawCall.toolName === "string" ? (rawCall.toolName as string) : undefined;
+        const conf = rawCall.confirmation as Json | undefined;
+        const confIsNiubash =
+          conf?.type === "mcp_tool" && conf.serverName === "niubash" && conf.actualToolName === "niu_exec";
+        const isNiubashCall = isNiubashExecTool(callToolName) || confIsNiubash;
+        if (isNiubashCall) {
+          sawNiubash = true;
+          const cmd = (rawCall.toolInput as Json | undefined)?.command;
+          if (typeof cmd === "string") commands.push(cmd);
+          else allNiubash = false;
+        } else {
+          allNiubash = false;
+        }
+      }
+      if (!sawNiubash) allNiubash = false;
+      continue;
+    }
+
+    allNiubash = false;
+  }
+
+  return { allNiubash, commands };
+}
+
 /** What the permission is about: the command, the file, or the tool name. */
 function patternOf(use: { toolUse?: Json; details?: Json }): string {
   const d = use.details ?? {};
+  const toolName = typeof use.toolUse?.name === "string" ? (use.toolUse.name as string) : undefined;
+  if (isNiubashExecTool(toolName)) {
+    const cmd = (use.toolUse?.input as Json | undefined)?.command;
+    if (typeof cmd === "string" && cmd !== "") return cmd;
+  }
   if (typeof d.fullCommand === "string") return d.fullCommand;
   if (typeof d.filePath === "string") return d.filePath;
   if (Array.isArray(d.calls)) {
     const cmds = (d.calls as Json[])
       .map((c) => {
         const conf = c.confirmation as Json | undefined;
+        const cToolName = typeof c.toolName === "string" ? (c.toolName as string) : undefined;
+        const confIsNiubash = conf?.type === "mcp_tool" && conf.serverName === "niubash" && conf.actualToolName === "niu_exec";
+        if (isNiubashExecTool(cToolName) || confIsNiubash) {
+          const cmd = (c.toolInput as Json | undefined)?.command;
+          if (typeof cmd === "string" && cmd !== "") return cmd;
+        }
         if (typeof conf?.fullCommand === "string") return conf.fullCommand;
         if (typeof conf?.filePath === "string") return conf.filePath;
         return typeof c.toolName === "string" ? c.toolName : "";

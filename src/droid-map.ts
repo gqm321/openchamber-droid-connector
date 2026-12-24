@@ -204,14 +204,69 @@ function editMetadata(output: string): Json {
 }
 
 /** Extra `metadata` a completed tool part carries so OpenChamber's renderers have what they expect. */
-export function toolMetadata(tool: string, output: string): Json {
+export function toolMetadata(tool: string, output: string, input?: Json): Json {
   if (tool === "question") return { answers: answersOf(output) };
   if (tool === "edit") return editMetadata(output);
+  if (tool === "skill" && input !== undefined) {
+    const name = str(input.name) ?? str(input.skill);
+    if (name !== undefined) return { name };
+  }
   return {};
 }
 
 /** Droid names an MCP server's tool `<server>___<tool>`; plugin tools are served by the `openchamber` server. */
 export const PLUGIN_TOOL_PREFIX = "openchamber___";
+
+export function isNiubashExecTool(name: string | undefined): boolean {
+  return name === "niubash___niu_exec" || name === "niubash__niu_exec" || name === "mcp:niubash/niu_exec";
+}
+
+export function formatToolOutput(rawToolName: string | undefined, mappedTool: string, rawText: string): string {
+  const triggered =
+    isNiubashExecTool(rawToolName) ||
+    (rawToolName === undefined && mappedTool === "bash" && rawText.trimStart().startsWith("{"));
+  if (!triggered) return rawText;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return rawText;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return rawText;
+  const obj = parsed as Json;
+  const mode = str(obj.mode);
+  const isNiuExec =
+    mode === "foreground" ||
+    mode === "background" ||
+    "output" in obj ||
+    "exitCode" in obj ||
+    "jobId" in obj;
+  if (!isNiuExec) return rawText;
+
+  if (mode === "background") {
+    if (typeof obj.output === "string" && obj.output !== "") return obj.output;
+    const jobId = obj.jobId;
+    const pid = obj.pid;
+    const status = str(obj.status) ?? "running";
+    const logFile = str(obj.logFile);
+    return `[background job ${String(jobId ?? "")}, pid=${String(pid ?? "")}, status=${status}${logFile !== undefined ? `, log=${logFile}` : ""}]`;
+  }
+
+  const body = typeof obj.output === "string" ? obj.output : "";
+  const tags: string[] = [];
+  const exitCode = obj.exitCode;
+  if (exitCode !== 0 && exitCode !== null && exitCode !== undefined) {
+    tags.push(`exit ${String(exitCode)}`);
+  }
+  if (obj.timedOut === true) tags.push("timed out");
+  if (obj.truncated === true) {
+    const outputFile = str(obj.outputFile);
+    tags.push(outputFile !== undefined ? `truncated ${outputFile}` : "truncated");
+  }
+  if (tags.length === 0) return body;
+  return `${body}\n[${tags.join(", ")}]`;
+}
 
 export interface MappedTool {
   tool: string;
@@ -243,9 +298,17 @@ export function mapTool(name: string, input: Json): MappedTool {
       const cwd = str(input.cwd);
       const description = cwd !== undefined ? `niubash (${cwd})` : "niubash";
       return {
-        tool: "niubash",
+        tool: "bash",
         input: { ...input, command, description },
         title: shorten(command || description),
+      };
+    }
+    case "Skill": {
+      const skillName = str(input.skill) ?? str(input.name);
+      return {
+        tool: "skill",
+        input: { ...input, ...(skillName !== undefined ? { name: skillName } : {}) },
+        title: skillName ?? "skill",
       };
     }
     case "Read":
@@ -535,6 +598,7 @@ export function parseDroidSessionFile(
 
   const out: OCMessageWithParts[] = [];
   const toolParts = new Map<string, OCToolPart>();
+  const toolRawNames = new Map<string, string>();
   /** Script wrapper tool_use id to the ids of calls nested inside it. */
   const scriptNested = new Map<string, number>();
   const nestedParts = new Map<string, OCToolPart[]>();
@@ -601,12 +665,13 @@ export function parseDroidSessionFile(
         if (b.type !== "tool_result") continue;
         const part = typeof b.tool_use_id === "string" ? toolParts.get(b.tool_use_id) : undefined;
         if (part === undefined) continue;
-        const text = resultText(b.content);
+        const rawName = typeof b.tool_use_id === "string" ? toolRawNames.get(b.tool_use_id) : undefined;
+        const text = formatToolOutput(rawName, part.tool, resultText(b.content));
         const start = part.state.status !== "pending" ? part.state.time.start : when;
         part.state =
           b.is_error === true
             ? { status: "error", input: part.state.input, error: text !== "" ? text : `tool ${part.tool} failed`, time: { start, end: when } }
-            : { status: "completed", input: part.state.input, output: text, title: part.state.status === "running" ? (part.state.title ?? part.tool) : part.tool, metadata: toolMetadata(part.tool, text), time: { start, end: when } };
+            : { status: "completed", input: part.state.input, output: text, title: part.state.status === "running" ? (part.state.title ?? part.tool) : part.tool, metadata: toolMetadata(part.tool, text, part.state.input), time: { start, end: when } };
       }
       if (blocks.some((b) => b.type === "tool_result")) continue;
       // injected context and Droid's own notices (e.g. "history has been compacted"),
@@ -683,6 +748,7 @@ export function parseDroidSessionFile(
           state: { status: "running", input: mapped.input, title: mapped.title, time: { start: when } },
         };
         toolParts.set(b.id, part);
+        toolRawNames.set(b.id, b.name);
         current!.parts.push(part);
         if (outer !== undefined) nestedParts.set(outer, [...(nestedParts.get(outer) ?? []), part]);
       }

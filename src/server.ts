@@ -8,6 +8,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import type { Duplex } from "node:stream";
+import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
@@ -16,7 +17,9 @@ import { SessionManager } from "./sessions.js";
 import { attachmentsOf } from "./attachments.js";
 import { agentDescription, getAgentName, getExposedAgentNames } from "./agent-name.js";
 import { loadCatalog, recordContextLimit, type Catalog } from "./catalog.js";
-import { stopDaemon } from "./daemon.js";
+import { getDaemon, stopDaemon } from "./daemon.js";
+import { PermissionStore } from "./permission-store.js";
+import { CapabilitiesService } from "./v2/capabilities.js";
 import {
   createV2Context,
   createV2Router,
@@ -136,6 +139,9 @@ export class AdapterServer {
     this.sessions.setEffortResolver(async (modelID) => (await this.catalog()).efforts?.[modelID]);
     this.sessions.setContextLimitRecorder((modelID, limit) => recordContextLimit(this.loadedCatalog, modelID, limit));
 
+    const permissionStore = new PermissionStore();
+    this.sessions.setPermissionStore(permissionStore);
+
     // --- 2.6.6 V2 stack ------------------------------------------------
     const formBridge = new FormBridge(this.sessions);
     const blobStore = new BlobStore();
@@ -172,6 +178,38 @@ export class AdapterServer {
       },
     });
 
+    const capabilities = new CapabilitiesService({
+      getDaemon,
+      findSessionId: (dir: string) => {
+        const candidates = this.sessions
+          .listAll()
+          .filter((s) => samePath(s.directory, dir))
+          .map((s) => {
+            const managed = this.sessions.get(s.id) as { droidSessionId?: string; droid?: unknown } | undefined;
+            return {
+              droidSessionId: managed?.droidSessionId,
+              live: managed?.droid !== undefined,
+              updated: s.time.updated ?? 0,
+            };
+          })
+          .filter((c): c is { droidSessionId: string; live: boolean; updated: number } => c.live && typeof c.droidSessionId === "string");
+        candidates.sort((a, b) => b.updated - a.updated);
+        return candidates[0]?.droidSessionId;
+      },
+      emitEvent: (directory, type, data) => {
+        const event: V2Envelope = {
+          id: `evt_${randomUUID().replaceAll("-", "")}`,
+          created: Date.now(),
+          type,
+          location: { directory },
+          data,
+        };
+        this.fanoutV2(directory, event);
+      },
+    });
+
+    this.sessions.setCapabilitiesNotifier((dir) => capabilities.notifyDirectoryUpdated(dir));
+
     this.ctx = createV2Context({
       defaultDirectory: options.defaultDirectory,
       // The real URL is only known after listen(); start() refreshes it.
@@ -183,6 +221,8 @@ export class AdapterServer {
       forms: formBridge,
       blobs: blobStore,
       worktrees,
+      permissions: permissionStore,
+      capabilities,
     });
     const ctx = this.ctx;
     // PtyManager needs the finished context (it fans its events out through it).
@@ -768,7 +808,9 @@ function dedupeV2Key(directory: string, frame: V2Envelope): string | undefined {
 function samePath(a: string, b: string): boolean {
   if (a === b) return true;
   try {
-    return resolve(a) === resolve(b);
+    const ra = resolve(a);
+    const rb = resolve(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
   } catch {
     return false;
   }
