@@ -263,6 +263,8 @@ function lexSplit(command: string): LexResult {
 interface Token {
   raw: string; // as it appeared (may include quotes)
   value: string; // unquoted/decoded for word inspection
+  start: number; // inclusive offset in segment
+  end: number; // exclusive offset in segment
 }
 
 function tokenize(segment: string): Token[] {
@@ -274,6 +276,7 @@ function tokenize(segment: string): Token[] {
       i++;
       continue;
     }
+    const start = i;
     let raw = "";
     let value = "";
     let mode: "normal" | "single" | "double" = "normal";
@@ -342,7 +345,7 @@ function tokenize(segment: string): Token[] {
       value += c;
       i++;
     }
-    tokens.push({ raw, value });
+    tokens.push({ raw, value, start, end: i });
   }
   return tokens;
 }
@@ -546,6 +549,23 @@ export function suggestSavePatterns(command: string): string[] {
   return out;
 }
 
+/**
+ * Unquote the leading command word (and subcommand word for known subcommand
+ * CLIs) while keeping the rest of the segment verbatim. This aligns matching
+ * with `suggestForSegment`, which emits unquoted `token.value` patterns.
+ */
+function unquoteSegmentHead(segment: string): string {
+  const tokens = tokenize(segment);
+  const t0 = tokens[0];
+  if (t0 === undefined) return segment;
+
+  const t1 = tokens[1];
+  if (SUBCOMMAND_CLIS.has(t0.value) && t1 !== undefined && !t1.value.startsWith("-") && t1.value.length > 0) {
+    return `${segment.slice(0, t0.start)}${t0.value} ${t1.value}${segment.slice(t1.end)}`;
+  }
+  return `${segment.slice(0, t0.start)}${t0.value}${segment.slice(t0.end)}`;
+}
+
 function globToRegex(pattern: string): RegExp {
   // Escape regex metacharacters except *, then turn * into .*
   let out = "^";
@@ -563,20 +583,15 @@ function globToRegex(pattern: string): RegExp {
     }
   }
   out += "$";
-  return new RegExp(out);
+  return new RegExp(out, "s");
 }
 
-export function matchesPattern(command: string, pattern: string): boolean {
-  const cmd = normalizeCommandText(command);
-  const pat = normalizeCommandText(pattern);
-
+function matchesSinglePattern(cmd: string, pat: string): boolean {
   if (pat === "*") return true;
 
   // Special-case trailing " *" (space + wildcard) to enforce word boundary.
   if (pat.endsWith(" *")) {
     const prefix = pat.slice(0, -2);
-    // If the prefix itself contains wildcards, fall back to a custom regex that
-    // treats the trailing " *" as (?:$| .+)? No - easier to handle carefully.
     if (!prefix.includes("*")) {
       if (cmd === prefix) return true;
       if (cmd.startsWith(prefix + " ")) return true;
@@ -584,20 +599,30 @@ export function matchesPattern(command: string, pattern: string): boolean {
     }
     // Prefix has wildcards too: build regex where trailing " *" means ($| <anything>)
     const prefixRe = globToRegex(prefix).source; // ^...$
-    // strip ^ and $ from prefixRe
     const prefixBody = prefixRe.slice(1, -1);
-    const re = new RegExp(`^${prefixBody}(?:| .*)$`);
+    const re = new RegExp(`^${prefixBody}(?:| .*)$`, "s");
     return re.test(cmd);
   }
 
   // General glob match
   if (pat.includes("*")) {
-    const re = globToRegex(pat);
-    return re.test(cmd);
+    return globToRegex(pat).test(cmd);
   }
 
   // Exact match
   return cmd === pat;
+}
+
+export function matchesPattern(command: string, pattern: string): boolean {
+  const cmd = normalizeCommandText(command);
+  const pat = normalizeCommandText(pattern);
+
+  if (matchesSinglePattern(cmd, pat)) return true;
+
+  const unquotedCmd = unquoteSegmentHead(cmd);
+  if (unquotedCmd !== cmd && matchesSinglePattern(unquotedCmd, pat)) return true;
+
+  return false;
 }
 
 export function matchesSavedCommand(

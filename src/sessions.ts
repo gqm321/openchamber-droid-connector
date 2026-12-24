@@ -191,16 +191,21 @@ function promptAppend(): string {
   return (process.env.OCDROID_SYSTEM_APPEND ?? DEFAULT_PROMPT_APPEND).trim();
 }
 
-function autonomy(): AutonomyLevel {
-  switch (process.env.OCDROID_AUTONOMY?.trim().toLowerCase()) {
+function autonomy(): AutonomyLevel | undefined {
+  const raw = process.env.OCDROID_AUTONOMY?.trim().toLowerCase();
+  if (!raw) return undefined;
+  switch (raw) {
     case "off":
       return AutonomyLevel.Off;
+    case "low":
+      return AutonomyLevel.Low;
     case "medium":
       return AutonomyLevel.Medium;
     case "high":
       return AutonomyLevel.High;
     default:
-      return AutonomyLevel.Low;
+      console.error(`[droid] ignoring unknown OCDROID_AUTONOMY="${raw}"; expected off|low|medium|high`);
+      return undefined;
   }
 }
 
@@ -443,9 +448,10 @@ export class SessionManager {
     }
     const disabledToolIds = envList("OCDROID_DISABLED_TOOLS");
     const mcpServers = await this.pluginServers(holder, directory);
+    const level = autonomy();
     const baseOptions = {
       cwd: directory,
-      autonomyLevel: autonomy(),
+      ...(level !== undefined ? { autonomyLevel: level } : {}),
       ...(modelId ? { modelId } : {}),
       ...(disabledToolIds.length > 0 ? { disabledToolIds } : {}),
       // Only new sessions: the SDK cannot set a system prompt when resuming one.
@@ -535,8 +541,12 @@ export class SessionManager {
    */
   private async configure(droid: DroidSession): Promise<void> {
     const mode = process.env.OCDROID_TOOL_MODE?.trim() === "script_only" ? "script_only" : "direct_only";
+    const level = autonomy();
     await droid
-      .updateSettings({ autonomyLevel: autonomy(), toolExecutionMode: mode } as Parameters<DroidSession["updateSettings"]>[0])
+      .updateSettings({
+        ...(level !== undefined ? { autonomyLevel: level } : {}),
+        toolExecutionMode: mode,
+      } as Parameters<DroidSession["updateSettings"]>[0])
       .catch((err: unknown) => console.error("[droid] could not apply session settings:", err instanceof Error ? err.message : err));
   }
 

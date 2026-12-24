@@ -89,7 +89,7 @@ bin/launch-opencode-rune-droid.sh --help
 | 变量 | 作用 |
 | --- | --- |
 | `OCDROID_MODEL` | 默认模型,缺省取 `~/.factory/settings.json` 的 `sessionDefaultSettings.model` |
-| `OCDROID_AUTONOMY` | Droid 自主级别,默认 `low`(需要权限时会在 UI 里询问) |
+| `OCDROID_AUTONOMY` | 覆盖 Droid 自主级别(`off` / `low` / `medium` / `high`);未设置时继承 Droid 的 `settings.json` 默认值 |
 | `OCDROID_AGENT` | 暴露的 agent 名,默认 `build` |
 | `OCDROID_TOOL_MODE` | Droid 的工具执行模式:缺省 `direct_only`(工具逐个直接调用);设为 `script_only` 启用 Programmatic Tool Calling,见下 |
 | `OCDROID_STATE_DIR` | 适配器状态目录(归档标记、模型记忆),默认 `~/.config/openchamber-droid-connector` |

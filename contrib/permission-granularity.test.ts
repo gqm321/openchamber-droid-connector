@@ -50,6 +50,7 @@ type ManagedSessionLike = {
 type SessionManagerInternals = {
   sessions: Map<string, ManagedSessionLike>;
   onPermission: (s: ManagedSessionLike | undefined, params: unknown) => Promise<string>;
+  configure: (droid: { updateSettings: (s: Record<string, unknown>) => Promise<void> }) => Promise<void>;
 };
 
 function makeManager() {
@@ -305,6 +306,39 @@ async function main(): Promise<void> {
     {
       const empty = extractNiubashCommands([]);
       ok("7: empty uses[] -> allNiubash is false", empty.allNiubash === false && empty.commands.length === 0);
+    }
+
+    // 8) configure() omits autonomyLevel when OCDROID_AUTONOMY is unset/empty/invalid, passes it when set
+    {
+      const prev = process.env.OCDROID_AUTONOMY;
+      try {
+        const { internals } = makeManager();
+        const recorded: Array<Record<string, unknown>> = [];
+        const fakeDroid = {
+          updateSettings: async (settings: Record<string, unknown>) => {
+            recorded.push(settings);
+          },
+        };
+
+        delete process.env.OCDROID_AUTONOMY;
+        await internals.configure(fakeDroid);
+        ok("8: unset OCDROID_AUTONOMY omits autonomyLevel", !("autonomyLevel" in (recorded[0] ?? {})));
+
+        process.env.OCDROID_AUTONOMY = "   ";
+        await internals.configure(fakeDroid);
+        ok("8: empty OCDROID_AUTONOMY omits autonomyLevel", !("autonomyLevel" in (recorded[1] ?? {})));
+
+        process.env.OCDROID_AUTONOMY = "medium";
+        await internals.configure(fakeDroid);
+        ok("8: medium OCDROID_AUTONOMY passes medium", recorded[2]?.autonomyLevel === "medium", `got ${String(recorded[2]?.autonomyLevel)}`);
+
+        process.env.OCDROID_AUTONOMY = "invalid-level";
+        await internals.configure(fakeDroid);
+        ok("8: invalid OCDROID_AUTONOMY omits autonomyLevel", !("autonomyLevel" in (recorded[3] ?? {})));
+      } finally {
+        if (prev === undefined) delete process.env.OCDROID_AUTONOMY;
+        else process.env.OCDROID_AUTONOMY = prev;
+      }
     }
 
     console.log(`\n== Summary ==`);

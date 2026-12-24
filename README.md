@@ -89,7 +89,7 @@ The script targets Linux `squashfs-root/AppRun`; it does not make the AppImage/A
 | Variable | Purpose |
 | --- | --- |
 | `OCDROID_MODEL` | Default model; falls back to `sessionDefaultSettings.model` in `~/.factory/settings.json` |
-| `OCDROID_AUTONOMY` | Droid autonomy level, default `low` (asks in the UI when permission is needed) |
+| `OCDROID_AUTONOMY` | Droid autonomy level override (`off`, `low`, `medium`, `high`); unset inherits Droid's `settings.json` default |
 | `OCDROID_AGENT` | Exposed agent name, default `build` |
 | `OCDROID_TOOL_MODE` | Droid tool execution mode: `direct_only` by default; set `script_only` to enable Programmatic Tool Calling (see below) |
 | `OCDROID_STATE_DIR` | Adapter state directory (archive markers, model memory), default `~/.config/openchamber-droid-connector` |

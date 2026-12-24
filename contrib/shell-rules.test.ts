@@ -287,6 +287,57 @@ function testMatchesSavedCommand(): void {
   const gitFlagPats = suggestSavePatterns("git -C /repo status");
   deepEq("git -C /repo status suggests git * (not git /repo *)", gitFlagPats, ["git *"]);
   ok("suggested pattern for git -C matches itself", matchesSavedCommand("git -C /repo status", gitFlagPats.map((r) => ({ action: "bash", resource: r }))));
+
+  // Quoted command heads, quoted assignments, and multiline wildcard matching
+  const quotedNodeCmd = "NODE=\"C:/Program Files/node/node.exe\"\n\"$NODE\" -e 'console.log(1)\nconsole.log(2)'";
+  const quotedNodePats = suggestSavePatterns(quotedNodeCmd);
+  deepEq("quoted NODE assignment + call suggests unquoted patterns", quotedNodePats, [
+    "NODE=C:/Program Files/node/node.exe",
+    "$NODE *",
+  ]);
+  ok(
+    "quoted NODE assignment + multiline call matches its own suggested rules",
+    matchesSavedCommand(quotedNodeCmd, quotedNodePats.map((r) => ({ action: "bash", resource: r }))),
+  );
+  ok(
+    "quoted executable with spaces matches unquoted rule",
+    matchesSavedCommand(
+      "\"D:/Program Files/Python/3145/python.exe\" -c 'print(1)\nprint(2)'",
+      [{ action: "bash", resource: "D:/Program Files/Python/3145/python.exe *" }],
+    ),
+  );
+  ok(
+    "quoted executable prefix still respects word boundary",
+    !matchesSavedCommand("\"$NODEX\" -e '1'", [{ action: "bash", resource: "$NODE *" }]),
+  );
+  ok(
+    "unquoted multi-token path does not match quoted executable rule",
+    !matchesSavedCommand("D:/Program Files/other", [{ action: "bash", resource: "D:/Program Files/Python/3145/python.exe *" }]),
+  );
+  ok(
+    "quoted git command and subcommand match git status *",
+    matchesSavedCommand("\"git\" \"status\" --short", [{ action: "bash", resource: "git status *" }]),
+  );
+  ok(
+    "git with quoted subcommand matches git status *",
+    matchesSavedCommand("git \"status\" --short", [{ action: "bash", resource: "git status *" }]),
+  );
+  ok(
+    "quoted git with -C flag matches git *",
+    matchesSavedCommand("\"git\" -C /repo status", [{ action: "bash", resource: "git *" }]),
+  );
+  ok(
+    "quoted spaces in non-head argument remain strict",
+    !matchesPattern('echo "a  b"', 'echo "a b"'),
+  );
+  ok(
+    "wildcard pattern matches across newlines",
+    matchesPattern("python3 -c 'a\nb'", "python* *"),
+  );
+  ok(
+    "non-trailing wildcard glob matches across newlines",
+    matchesPattern("python3 -c 'a\nb'", "python3 -c *"),
+  );
 }
 
 function main(): void {
