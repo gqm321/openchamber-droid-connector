@@ -22,6 +22,7 @@
  *    OpenAPI V2Event anyOf by the contract tests).
  */
 
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { spawn as ptySpawn, type IPty } from "node-pty";
 import {
@@ -222,6 +223,30 @@ export function offsetFromCursor(raw: string | null | undefined): number {
 
 const FOREGROUND_TTL_MS = 1000;
 
+/** Shell used when the client does not name one. */
+function defaultShell(): string {
+  if (process.platform === "win32") return process.env.ComSpec || "cmd.exe";
+  return process.env.SHELL || "/bin/bash";
+}
+
+/** node-pty needs string env values; drop undefined/empty leftovers. */
+function cleanEnv(source: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Windows has no signals: node-pty only terminates the shell, so ConPTY
+ * children (a running command, a nested shell) would outlive the terminal.
+ */
+function killWindowsTree(pid: number): void {
+  if (!Number.isFinite(pid) || pid <= 0) return;
+  spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+}
+
 /** Best-effort foreground process name of the PTY's process group (Linux). */
 function foregroundProcessOf(pid: number): string | null {
   if (process.platform !== "linux") return null;
@@ -279,14 +304,14 @@ export class PtyManager implements PtyManagerLike {
   create(input: V2PtyCreateInput): V2PersistentPtyInfo {
     const id = genV2Id("pty");
     const cwd = input.cwd ?? this.ctx.defaultDirectory;
-    const command = input.command || process.env.SHELL || "/bin/bash";
+    const command = input.command || defaultShell();
     const args = input.args;
     const size = sanitizeSize(input.size) ?? { ...DEFAULT_PTY_SIZE };
-    const env: Record<string, string | undefined> = {
+    const env = cleanEnv({
       ...process.env,
       ...input.env,
       TERM: input.env.TERM ?? "xterm-256color",
-    };
+    });
 
     let proc: IPty;
     try {
@@ -423,14 +448,16 @@ export class PtyManager implements PtyManagerLike {
     if (rec === undefined) return;
     if (rec.status === "running") {
       try {
-        rec.proc.kill(); // SIGHUP — a shell treats this as EOF/logout
+        rec.proc.kill(); // SIGHUP on POSIX; on Windows closes ConPTY and reaps console processes
       } catch {
         // already dead
       }
       await Promise.race([rec.exitPromise, delay(2000)]);
       if (rec.status === "running") {
+        // Last resort: on Windows force-kill the whole tree (no signals there).
+        if (process.platform === "win32") killWindowsTree(rec.pid);
         try {
-          rec.proc.kill("SIGKILL");
+          rec.proc.kill(process.platform === "win32" ? undefined : "SIGKILL");
         } catch {
           // ignore
         }

@@ -99,7 +99,7 @@ The script targets Linux `squashfs-root/AppRun`; it does not make the AppImage/A
 | `OCDROID_DEBUG_BODY` | Set to `1` to also log V2.6 request bodies (may contain message text) |
 | `OCDROID_DEBUG_NOTIFICATIONS` | File path; appends every raw Droid notification (type, id, turn state at the time) for diagnosing "some output did not stream" |
 | `OCDROID_PLUGINS` | Set to `0` to skip loading plugin tools from `OPENCODE_CONFIG_CONTENT` |
-| `OCDROID_PRELOAD_TOOLS` | Comma/space separated tools to preload (e.g. `mcp:niubash`) so the first turn can call them without `ToolSearch`; failures are logged and degrade (set `OCDROID_PRELOAD_STRICT=1` to error instead) |
+| `OCDROID_PRELOAD_TOOLS` | Comma/space separated tools to preload (e.g. `mcp:niubash`) so the first turn can call them without `ToolSearch`; failures are logged and degrade (set `OCDROID_PRELOAD_STRICT=1` to error instead). On Windows, defaults to `mcp:niubash` when unset |
 | `OCDROID_DISABLED_TOOLS` | Comma/space separated tools to disable (e.g. `Execute`) |
 | `OCDROID_ENV_FILE` | Optional `KEY=VALUE` env file, default `~/.config/openchamber-droid-connector/env` (does not override already-set variables; handy for desktop launches) |
 | `OCDROID_SYSTEM_APPEND` | Text appended to new-session system prompts; by default asks Droid to answer in the user's language (AskUser questions/options and plan bodies included). Empty string disables it. New sessions only: the Droid SDK cannot set a system prompt when resuming |

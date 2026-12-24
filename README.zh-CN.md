@@ -99,7 +99,7 @@ bin/launch-opencode-rune-droid.sh --help
 | `OCDROID_DEBUG_BODY` | 设为 `1` 时同时记录 V2.6 的请求体(可能包含消息正文) |
 | `OCDROID_DEBUG_NOTIFICATIONS` | 文件路径;设置后把 Droid 的每条原始通知(类型、id、适配器当时的回合状态)追加到该文件,用于排查"某段输出没有实时显示" |
 | `OCDROID_PLUGINS` | 设为 `0` 则不加载 `OPENCODE_CONFIG_CONTENT` 里的插件工具 |
-| `OCDROID_PRELOAD_TOOLS` | 逗号或空格分隔的预加载工具列表(如 `mcp:niubash`),新会话首轮即可直接调用,无需 `ToolSearch`;失败时默认记录日志并降级(设 `OCDROID_PRELOAD_STRICT=1` 改为报错) |
+| `OCDROID_PRELOAD_TOOLS` | 逗号或空格分隔的预加载工具列表(如 `mcp:niubash`),新会话首轮即可直接调用,无需 `ToolSearch`;失败时默认记录日志并降级(设 `OCDROID_PRELOAD_STRICT=1` 改为报错)。Windows 上未设置时默认为 `mcp:niubash` |
 | `OCDROID_DISABLED_TOOLS` | 逗号或空格分隔的禁用工具列表(如 `Execute`) |
 | `OCDROID_ENV_FILE` | 可选的 `KEY=VALUE` 环境配置文件,默认 `~/.config/openchamber-droid-connector/env`(不覆盖已设置的环境变量,方便桌面端启动时配置) |
 | `OCDROID_SYSTEM_APPEND` | 追加到新会话系统提示词的文字,缺省让 Droid 用用户的语言回答(含 AskUser 的问题/选项与计划正文);设为空字符串则不追加。只对新建会话生效,Droid SDK 恢复旧会话时不能设置系统提示 |

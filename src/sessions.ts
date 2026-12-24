@@ -424,6 +424,13 @@ export class SessionManager {
     const modelId = process.env.OCDROID_MODEL?.trim();
     const append = promptAppend();
     const preloadToolIds = envList("OCDROID_PRELOAD_TOOLS");
+    // Windows-only: Droid keeps just a fixed handful of tools in context, so
+    // every other tool needs ToolSearch first. Preloading the Niubash shell MCP
+    // lets the first turn call it directly. An explicit OCDROID_PRELOAD_TOOLS
+    // (even empty) wins over this default.
+    if (process.env.OCDROID_PRELOAD_TOOLS === undefined && process.platform === "win32") {
+      preloadToolIds.push("mcp:niubash");
+    }
     const disabledToolIds = envList("OCDROID_DISABLED_TOOLS");
     const mcpServers = await this.pluginServers(holder, directory);
     const baseOptions = {

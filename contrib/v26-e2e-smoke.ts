@@ -28,7 +28,7 @@ process.env.OCDROID_WORKTREE_DIR = join(process.env.OCDROID_STATE_DIR, "worktree
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
 import type { AdapterServer } from "../src/server.js";
@@ -635,6 +635,7 @@ async function main(): Promise<void> {
   git(WORKSPACE, "init", "-q");
   git(WORKSPACE, "commit", "--allow-empty", "-q", "-m", "init");
   const PASSWORD = process.env.OPENCODE_SERVER_PASSWORD!;
+  const TEST_SHELL = process.platform === "win32" ? (process.env.ComSpec ?? "cmd.exe") : "/bin/sh";
 
   console.log(`workspace: ${WORKSPACE}`);
   const manager = new ScriptedSessionManager();
@@ -878,11 +879,17 @@ async function main(): Promise<void> {
     ok("GET /api/worktree → [] on a fresh repo", wtList0.status === 200 && Array.isArray(wtList0.json) && (wtList0.json as unknown[]).length === 0, wtList0.text.slice(0, 120));
     const wtCreate = await api(url, "/api/worktree", { method: "POST", auth: PASSWORD, body: JSON.stringify({ projectID: WORKSPACE, name: "e2e-feature" }) });
     const wtDir = (wtCreate.json as { directory?: string }).directory ?? "";
-    ok("POST /api/worktree creates a real worktree", wtCreate.status === 200 && /^\/.*e2e-feature/.test(wtDir), wtCreate.text.slice(0, 160));
+    ok("POST /api/worktree creates a real worktree", wtCreate.status === 200 && isAbsolute(wtDir) && wtDir.includes("e2e-feature"), wtCreate.text.slice(0, 160));
     const wtList1 = await api(url, `/api/worktree?projectID=${encodeURIComponent(WORKSPACE)}`, { auth: PASSWORD });
     ok("worktree list now contains it", ((wtList1.json as Array<{ directory?: string }>) ?? []).some((w) => w.directory === wtDir));
     const projectList = await api(url, `/api/project?location[directory]=${encodeURIComponent(WORKSPACE)}`, { auth: PASSWORD });
-    ok("/api/project advertises the worktree as a sandbox", JSON.stringify(projectList.json).includes(wtDir), JSON.stringify(projectList.json).slice(0, 220));
+    // Compare the *escaped* path: JSON.stringify doubles Windows backslashes.
+    const normCase = (s: string) => (process.platform === "win32" ? s.toLowerCase() : s);
+    ok(
+      "/api/project advertises the worktree as a sandbox",
+      normCase(JSON.stringify(projectList.json)).includes(normCase(JSON.stringify(wtDir).slice(1, -1))),
+      JSON.stringify(projectList.json).slice(0, 220),
+    );
     const wtRemove = await api(url, "/api/worktree", { method: "DELETE", auth: PASSWORD, body: JSON.stringify({ projectID: WORKSPACE, directory: wtDir, force: true }) });
     ok("DELETE /api/worktree → 204", wtRemove.status === 204);
     await sse.waitFor("worktree.updated", () => true, 3_000).catch(() => undefined);
@@ -898,7 +905,7 @@ async function main(): Promise<void> {
     const term = await api(url, `/api/experimental/session/${sessionId}/terminal`, {
       method: "POST",
       auth: PASSWORD,
-      body: JSON.stringify({ command: "/bin/sh", args: [], title: "e2e-term", env: {}, size: { cols: 80, rows: 24 } }),
+      body: JSON.stringify({ command: TEST_SHELL, args: [], title: "e2e-term", env: {}, size: { cols: 80, rows: 24 } }),
     });
     const pty = dataOf(term) as { id?: string; sessionID?: string; status?: string; output?: { head?: number; tail?: number }; userTitle?: unknown; foregroundProcess?: unknown; size?: { cols?: number; rows?: number } };
     ok("terminal created with 12 required fields", term.status === 200 && /^pty/.test(pty.id ?? "") && pty.sessionID === sessionId && pty.status === "running" && typeof pty.pid === "number" && pty.userTitle === null && "foregroundProcess" in pty && typeof pty.output?.tail === "number" && pty.size?.cols === 80, JSON.stringify(pty).slice(0, 240));

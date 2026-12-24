@@ -227,6 +227,10 @@ class WsClient {
 
 const WORK_DIR = mkdtempSync(join(tmpdir(), "oc26-track-e-"));
 
+/** Shell present on every supported platform (the tests only need a live PTY). */
+const TEST_SHELL = process.platform === "win32" ? (process.env.ComSpec ?? "cmd.exe") : "/bin/bash";
+const TEST_SHELL_ARGS = process.platform === "win32" ? [] : ["--norc"];
+
 const MOCK_SESSIONS = {
   get: (id: string) =>
     id === "ses_test"
@@ -297,7 +301,7 @@ async function testRestAndLifecycle(t: TestServer): Promise<string> {
   const created = await request(t.server, "/api/experimental/session/ses_test/terminal", {
     method: "POST",
     headers: auth,
-    body: JSON.stringify({ args: ["--norc"], title: "bash", env: {}, cwd: WORK_DIR }),
+    body: JSON.stringify({ command: TEST_SHELL, args: TEST_SHELL_ARGS, title: "bash", env: {}, cwd: WORK_DIR }),
   });
   ok("POST terminal → 200", created.status === 200, `${created.status} ${created.text.slice(0, 120)}`);
   ok("created body validates PersistentPty.Info", (() => {
@@ -576,7 +580,7 @@ async function testPlainPtySurface(t: TestServer): Promise<void> {
   const created = await request(t.server, "/api/pty", {
     method: "POST",
     headers: auth,
-    body: JSON.stringify({ command: "/bin/bash", args: ["--norc"], title: "plain", env: {} }),
+    body: JSON.stringify({ command: TEST_SHELL, args: TEST_SHELL_ARGS, title: "plain", env: {} }),
   });
   ok("POST /api/pty → 200", created.status === 200, `${created.status} ${created.text.slice(0, 160)}`);
   ok("plain pty validates Pty schema", (() => {

@@ -10,7 +10,7 @@
 
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { agentDescription, getExposedAgentNames } from "../agent-name.js";
 import {
@@ -55,16 +55,42 @@ function shellOptions(): Array<{ path: string; name: string; acceptable: boolean
   const add = (p: string | undefined) => {
     if (typeof p === "string" && p !== "" && !candidates.includes(p)) candidates.push(p);
   };
-  add(process.env.SHELL);
-  for (const p of ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh"]) add(p);
+  if (process.platform === "win32") {
+    // ConPTY can spawn any of these; cmd.exe is the one guaranteed to exist.
+    add(process.env.ComSpec);
+    add(findOnPath("powershell.exe"));
+    add(findOnPath("pwsh.exe"));
+    const bash = findOnPath("bash.exe");
+    // Skip the WSL launcher in System32; a Git/MSYS bash is a real terminal.
+    if (bash !== undefined && !/system32/i.test(bash)) add(bash);
+  } else {
+    add(process.env.SHELL);
+    for (const p of ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh"]) add(p);
+  }
   const out: Array<{ path: string; name: string; acceptable: boolean }> = [];
   for (const p of candidates) {
     const ok = isExecutable(p);
     if (ok) out.push({ path: p, name: basename(p), acceptable: true });
     else if (p === process.env.SHELL) out.push({ path: p, name: basename(p), acceptable: false });
   }
-  if (out.length === 0) out.push({ path: "/bin/sh", name: "sh", acceptable: false });
+  if (out.length === 0) {
+    out.push(
+      process.platform === "win32"
+        ? { path: process.env.ComSpec ?? "cmd.exe", name: "cmd.exe", acceptable: false }
+        : { path: "/bin/sh", name: "sh", acceptable: false },
+    );
+  }
   return out;
+}
+
+/** First `exe` found in PATH (used to discover Windows shells). */
+function findOnPath(exe: string): string | undefined {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    const full = join(dir, exe);
+    if (isExecutable(full)) return full;
+  }
+  return undefined;
 }
 
 interface ProjectOverride {
