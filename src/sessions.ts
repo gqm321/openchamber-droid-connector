@@ -571,20 +571,11 @@ export class SessionManager {
     return { servers, cleanup };
   }
 
-  /**
-   * Droid may run its tools through a `Script` wrapper; OpenChamber's tool
-   * renderers only understand individual calls (Execute, Read, Edit, ...), so
-   * force direct execution. Autonomy is re-applied on resume, where the SDK
-   * does not accept it as an option.
-   */
+  /** Autonomy is re-applied on resume, where the SDK does not accept it as an option. */
   private async configure(droid: DroidSession): Promise<void> {
-    const mode = process.env.OCDROID_TOOL_MODE?.trim() === "script_only" ? "script_only" : "direct_only";
     const level = autonomy();
     await droid
-      .updateSettings({
-        ...(level !== undefined ? { autonomyLevel: level } : {}),
-        toolExecutionMode: mode,
-      } as Parameters<DroidSession["updateSettings"]>[0])
+      .updateSettings((level !== undefined ? { autonomyLevel: level } : {}) as Parameters<DroidSession["updateSettings"]>[0])
       .catch((err: unknown) => console.error("[droid] could not apply session settings:", err instanceof Error ? err.message : err));
   }
 

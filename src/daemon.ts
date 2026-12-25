@@ -56,13 +56,40 @@ export function configureDaemon(config: DroidConfig): void {
   }
 }
 
+type InitializeSession = (params: Record<string, unknown>, options?: unknown) => Promise<unknown>;
+
+/**
+ * OpenChamber's tool renderers only understand individual calls, and Droid's
+ * `Script` wrapper also asks for approval before any PreToolUse hook sees the
+ * inner call, so tools run directly unless `script_only` is requested.
+ *
+ * droid-sdk 0.12 drops `toolExecutionMode` from its public session options, and
+ * Droid only reads it when a session is created, so it is added to the request
+ * on its way to the daemon.
+ */
+export function applyToolExecutionMode(daemon: ConnectedDroid): ConnectedDroid {
+  const controller = (daemon.sessions as unknown as { controller?: { initializeSession?: InitializeSession } })
+    .controller;
+  const initialize = controller?.initializeSession;
+  if (controller === undefined || typeof initialize !== "function") {
+    console.error("[droid] this droid-sdk version cannot set the tool execution mode; tools may run inside Script");
+    return daemon;
+  }
+  const toolExecutionMode = process.env.OCDROID_TOOL_MODE?.trim() === "script_only" ? "script_only" : "direct_only";
+  controller.initializeSession = (params, options) =>
+    initialize.call(controller, { ...params, toolExecutionMode }, options);
+  return daemon;
+}
+
 export function getDaemon(): Promise<ConnectedDroid> {
   if (daemonPromise === undefined) {
     const resolved = resolveDroidConfig();
-    daemonPromise = startDaemon(resolved).catch((err) => {
-      daemonPromise = undefined;
-      throw err;
-    });
+    daemonPromise = startDaemon(resolved)
+      .then(applyToolExecutionMode)
+      .catch((err) => {
+        daemonPromise = undefined;
+        throw err;
+      });
   }
   return daemonPromise;
 }
