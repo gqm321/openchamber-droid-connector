@@ -33,7 +33,7 @@
   version 2 事件（见 §3.3）。
 - [RUNE-TESTING.md](./RUNE-TESTING.md) 的验收清单仍包含权限 “Always”；Rune Desktop 2.6.6 权限卡是否展示“始终允许”取决于
   `Permission.Request.save`（可保存模式）是否非空：`save` 为空时仅“允许一次/拒绝”，`save` 非空时 UI 可展示“始终允许”。
-  本适配器现对 `bash`（`niubash___niu_exec`）按指令级规则下发 `save`，并在本地持久化审批规则（见 §3.5）。
+  本适配器现对 `bash`（`niubash___niu_exec`）按指令级规则下发 `save`，并在本地持久化审批规则（见 §3.9）。
 
 发现新的偏差时：先在此登记，再决定是更新原始资料还是仅以本文件说明。
 
@@ -91,10 +91,11 @@
 
 - `src/sessions.ts`：`SessionManager`，一个 OpenCode 会话对应一个 Droid 会话（`@factory/droid-sdk` 子进程）；
   负责 turn 生命周期、steer/queue、权限与问题桥、压缩、usage、reasoning 归因。
+- `src/daemon.ts`：Droid daemon 连接与认证；建会话请求在这里补上工具执行模式（见 §3.11）。
 - `src/session-store.ts`：`sessions.json` 注册表（metadata、aliases、publicId、pending 投递）
   与 Droid JSONL/settings 解析。
 - `src/droid-map.ts`：Droid 消息/工具/历史 → OpenCode 结构；`parseDroidSessionFile` 是重启后历史的唯一来源。
-- `src/shell-rules.ts`：bash 复合命令拆分/模式推导/规则匹配（`matchesSavedCommand` 仅在全部子命令被规则覆盖时放行）。
+- `src/shell-rules.ts`：bash 复合命令拆分/模式推导/规则匹配（`matchesSavedCommand` 仅在全部子命令被规则覆盖时放行；通配规则只对白名单命令生效，见 §3.9）。
 - `src/permission-store.ts`：本地权限规则库（`permissions-saved.json`，项目作用域 + `global`）。
 - `src/v2.ts`：**旧的** v2 翻译层（与 openchamber-mcode 的共享历史），新功能一律进 `src/v2/`；
   只有在维护旧 OpenChamber 2.0.4 兼容时才动它，并注意文件头的 mcode 同步说明。
@@ -196,6 +197,9 @@
 - **指令级审批规则（`permissions-saved.json`）**：
   - `src/permission-store.ts`（`PermissionStore`）将规则持久化到 `OCDROID_STATE_DIR/permissions-saved.json`（默认 `~/.config/openchamber-droid-connector/`），规则形状严格为 `PermissionSaved.Info`（`id/projectID/action/resource/time`）。
   - `src/sessions.ts` 对 niubash 命令（直调与 `Script` 嵌套 `details.calls[]`）做命令拆分/模式推导（`src/shell-rules.ts`）。命中已保存 `bash` 规则时自动 `ProceedOnce`（不弹窗）；否则弹审批并下发 `save`（指令级模式，如 `git status *`）。用户选择“始终允许”时仅写本地规则并向 Droid 回复 `ProceedOnce`（不发送 `ProceedAlwaysTools`，避免 Droid 侧粒度漂移）。
+  - 只有普通 MCP 审批适用规则：直调的 `confirmationType` 为 `mcp_tool`，或 `Script` 的全部嵌套调用为 `mcp_tool` 且没有 `alwaysAsk`。沙箱/Droid Shield 违规请求即使命令相同也必须弹窗，且不下发 `save`。
+  - **通配符是白名单**（`src/shell-rules.ts`）：只有 `WILDCARD_COMMANDS`、`WILDCARD_SUBCOMMANDS`、只读 `gh` 子命令、`command -v`、`uniq`（仅选项参数）以及不带写文件/执行程序选项的 `find`/`fd`/`rg`/`sort`/`tree`/`printf` 能被记成 `xxx *`。其他命令（解释器、包装命令、shell 关键字、环境变量前缀、未知工具）只记住并匹配原文；以 ` *` 结尾的原文不下发 `save`。`WILDCARD_COMMANDS` 之外的命令只要参数里有 `$`、`{` 或未加引号的 `*`/`?`/`[`，也按原文处理：名为 `-delete` 的文件能让 `find . -del*` 变成 `find . -delete`。匹配时同样按此判断，所以旧版本存下的宽规则自动失效。扩充白名单前先确认该命令的任何参数都不能写任意文件或执行程序（`npm test`、`cargo build`、`dotnet build` 这类本来就运行项目代码，属于有意放行）。
+  - 词法分析遇到无法可靠处理的写法（替换、heredoc、`$'...'`、复杂 `${...}`、单独的 CR 等）按 ambiguous 处理：不自动放行、不下发 `save`。它只是对 Niubash 解析器的近似，不是安全边界；已知分歧是续行后的注释里的引号。规则匹配不看 `niu_exec` 的 `cwd`，也不跟踪 `cd`：`cd other && git status` 会按两条规则分别放行，而目标仓库的 git 配置（如 `core.fsmonitor`）可以执行程序。
   - 非 shell MCP 工具的“始终允许”按 Droid 实际提供的 outcome 选择（`ProceedAlways` → `ProceedAlwaysTools` → `ProceedAlwaysServer` → 回退 `ProceedOnce`）。
 - **Skills/MCP 实时同步与冷启动降级**（`src/v2/capabilities.ts` + `src/server.ts`）：
   - 有会话时通过 Droid daemon `skills.list` / `mcp.listServers` 查询；无会话或查询失败时降级：Skills 扫描 `.factory/skills/*/SKILL.md`（项目 > 全局 > 插件，按 name 去重），MCP 从 `mcp.getConfig()` 映射。
@@ -214,6 +218,14 @@
   - 连接/断开/收到 Rune `notifications/tools/list_changed` 时刷新缓存，向 HTTP MCP SSE 流推送 `notifications/tools/list_changed`，并广播 `mcp.status.changed`。
   - `src/droid-map.ts` 将 `opencode_desktop___<tool>` 解包为 `<tool>` 并为 `browser_*` 生成可读标题。
 - **实测与待验证项**：已真机验证 Rune 桌面端连接后浏览器工具与动态 `notifications/tools/list_changed` 可在 Droid 会话内生效（实测目录中除 `browser_*` 外还会按 Rune 端状态暴露 `knobs_*`、`settings_*`、`open_file`、`open_diff`、`open_terminal` 等，且 `browser_file`/`browser_files` 会动态上下线）。`browser_open` 在隔离/远端场景下是否依赖 `/api/experimental/browser/tunnel` 仍待单独验证。
+
+### 3.11 工具执行模式与审批钩子
+
+- **问题**：`@factory/droid-sdk` 0.12.0 的 `createSession` 与 `updateSettings` 都会丢掉 `toolExecutionMode`，Droid 又只在创建会话时读取它（settings 文件里的同名键无效）。不补这个字段，执行模式由模型默认值决定，有的模型默认走 `Script`。
+- **做法**：`src/daemon.ts` 的 `applyToolExecutionMode()` 包装 SDK 内部的 `daemon.sessions.controller.initializeSession`，在请求里补上 `direct_only`，`OCDROID_TOOL_MODE=script_only` 时补 `script_only`。
+- **升级 droid-sdk 时**：这是非公开接口。启动日志出现 `cannot set the tool execution mode` 说明接口已变；新建一个会话确认工具仍是直接调用。SDK 公开支持该字段后删掉包装。
+- **已有会话**：模式随会话固定，切换 `OCDROID_TOOL_MODE` 只影响新会话。
+- **审批钩子**：`script_only` 下 Droid 先就整个 `Script` 请求权限，`PreToolUse` 钩子之后才看到内部调用，所以钩子无法预先放行。需要钩子生效时保持 `direct_only`。
 
 ---
 
