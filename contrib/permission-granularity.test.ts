@@ -204,7 +204,7 @@ async function main(): Promise<void> {
       const asked = askedEvents(events);
       ok("3: compound command asks for approval", asked.length === 1, `got ${asked.length}`);
       deepEq("3: compound command patterns show real command", asked[0]?.patterns, ["git status && rm -rf /tmp/x"]);
-      deepEq("3: compound command suggests both subcommand patterns", asked[0]?.always, ["git status *", "rm *"]);
+      deepEq("3: compound command suggests both subcommand patterns", asked[0]?.always, ["git status *", "rm -rf /tmp/x"]);
 
       const reqId = asked[0]?.id ?? "";
       ok("3: reply once works", sm.replyPermission(reqId, "once") === true);
@@ -338,6 +338,53 @@ async function main(): Promise<void> {
       } finally {
         if (prev === undefined) delete process.env.OCDROID_AUTONOMY;
         else process.env.OCDROID_AUTONOMY = prev;
+      }
+    }
+
+    // 9) violations and alwaysAsk calls are neither auto-approved nor saveable
+    {
+      const violations: Array<{ name: string; use: Record<string, unknown> }> = [
+        {
+          name: "direct sandbox violation",
+          use: {
+            confirmationType: "sandbox_violation",
+            toolUse: { id: "toolu_8", name: "niubash___niu_exec", input: { command: "git status" } },
+          },
+        },
+        ...["sandbox_violation", "droid_shield_violation", "mcp_tool"].map((type) => ({
+          name: type === "mcp_tool" ? "nested alwaysAsk" : `nested ${type}`,
+          use: {
+            confirmationType: "script",
+            toolUse: { id: "toolu_9", name: "Script", input: {} },
+            details: {
+              calls: [
+                {
+                  toolName: "niubash___niu_exec",
+                  toolInput: { command: "git status" },
+                  confirmation: { type },
+                  ...(type === "mcp_tool" ? { alwaysAsk: true } : {}),
+                },
+              ],
+            },
+          },
+        })),
+      ];
+
+      for (const v of violations) {
+        const { sm, internals, events, session } = makeManager();
+        sm.setPermissionStore(store);
+        for (const r of store.activeForProject(session.info.directory)) store.delete(r.id);
+        store.add({ projectID: session.info.directory, action: "bash", resource: "git status *" });
+
+        const p = internals.onPermission(session, {
+          toolUses: [v.use],
+          options: [{ label: "Proceed once", value: ToolConfirmationOutcome.ProceedOnce }],
+        });
+        const asked = askedEvents(events);
+        ok(`9: ${v.name} asks despite a saved rule`, asked.length === 1, `got ${asked.length}`);
+        deepEq(`9: ${v.name} offers no always`, asked[0]?.always, []);
+        sm.replyPermission(asked[0]?.id ?? "", "reject");
+        await p;
       }
     }
 

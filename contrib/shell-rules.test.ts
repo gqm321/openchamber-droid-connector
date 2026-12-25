@@ -169,13 +169,13 @@ function testSuggest(): void {
 
   deepEq("git subcommand", suggestSavePatterns("git status -s"), ["git status *"]);
   deepEq("git subcommand no extra args", suggestSavePatterns("git status"), ["git status *"]);
-  deepEq("npm run", suggestSavePatterns("npm run build -- --watch"), ["npm run *"]);
-  deepEq("docker compose", suggestSavePatterns("docker compose up -d"), ["docker compose *"]);
-  deepEq("python -m style (2nd non-dash)", suggestSavePatterns("python script.py arg"), ["python script.py *"]);
+  deepEq("npm run", suggestSavePatterns("npm run build -- --watch"), ["npm run build -- --watch"]);
+  deepEq("docker compose", suggestSavePatterns("docker compose up -d"), ["docker compose up -d"]);
+  deepEq("interpreter stays exact", suggestSavePatterns("python script.py arg"), ["python script.py arg"]);
 
   deepEq("pipe yields multiple patterns", suggestSavePatterns("ls -la | grep foo"), ["ls *", "grep *"]);
   deepEq("chain dedupes", suggestSavePatterns("git status && git status -s"), ["git status *"]);
-  deepEq("mixed chain", suggestSavePatterns("git status && rm -rf /tmp/x"), ["git status *", "rm *"]);
+  deepEq("mixed chain", suggestSavePatterns("git status && rm -rf /tmp/x"), ["git status *", "rm -rf /tmp/x"]);
 
   deepEq("newline split", suggestSavePatterns("echo hi\necho bye"), ["echo *"]);
 
@@ -220,7 +220,7 @@ function testMatchesSavedCommand(): void {
   const gitAnyRule = [{ action: "bash", resource: "git *" }];
   const multiRules = [
     { action: "bash", resource: "git status *" },
-    { action: "bash", resource: "rm *" },
+    { action: "bash", resource: "rm -rf /tmp/x" },
   ];
 
   ok("single command allowed", matchesSavedCommand("git status", gitStatusRule));
@@ -256,8 +256,7 @@ function testMatchesSavedCommand(): void {
   // empty command
   ok("empty command denied", !matchesSavedCommand("   ", gitStatusRule));
 
-  // env assignment stripped before match
-  ok("env prefix stripped then matched", matchesSavedCommand("FOO=bar git status -s", gitStatusRule));
+  ok("env prefix not covered by a wildcard rule", !matchesSavedCommand("FOO=bar git status -s", gitStatusRule));
 
   // newline split
   ok("newline chain allowed when both match", matchesSavedCommand("git status\ngit status -s", gitStatusRule));
@@ -285,23 +284,23 @@ function testMatchesSavedCommand(): void {
   ok("file redirect >> denied even with *", !matchesSavedCommand("echo hi >> out.txt", [{ action: "bash", resource: "*" }]));
 
   const gitFlagPats = suggestSavePatterns("git -C /repo status");
-  deepEq("git -C /repo status suggests git * (not git /repo *)", gitFlagPats, ["git *"]);
+  deepEq("git -C /repo status stays exact", gitFlagPats, ["git -C /repo status"]);
   ok("suggested pattern for git -C matches itself", matchesSavedCommand("git -C /repo status", gitFlagPats.map((r) => ({ action: "bash", resource: r }))));
 
   // Quoted command heads, quoted assignments, and multiline wildcard matching
   const quotedNodeCmd = "NODE=\"C:/Program Files/node/node.exe\"\n\"$NODE\" -e 'console.log(1)\nconsole.log(2)'";
   const quotedNodePats = suggestSavePatterns(quotedNodeCmd);
-  deepEq("quoted NODE assignment + call suggests unquoted patterns", quotedNodePats, [
-    "NODE=C:/Program Files/node/node.exe",
-    "$NODE *",
+  deepEq("quoted NODE assignment + call suggests exact text", quotedNodePats, [
+    'NODE="C:/Program Files/node/node.exe"',
+    "\"$NODE\" -e 'console.log(1)\nconsole.log(2)'",
   ]);
   ok(
     "quoted NODE assignment + multiline call matches its own suggested rules",
     matchesSavedCommand(quotedNodeCmd, quotedNodePats.map((r) => ({ action: "bash", resource: r }))),
   );
   ok(
-    "quoted executable with spaces matches unquoted rule",
-    matchesSavedCommand(
+    "interpreter path is not covered by a wildcard rule",
+    !matchesSavedCommand(
       "\"D:/Program Files/Python/3145/python.exe\" -c 'print(1)\nprint(2)'",
       [{ action: "bash", resource: "D:/Program Files/Python/3145/python.exe *" }],
     ),
@@ -323,8 +322,8 @@ function testMatchesSavedCommand(): void {
     matchesSavedCommand("git \"status\" --short", [{ action: "bash", resource: "git status *" }]),
   );
   ok(
-    "quoted git with -C flag matches git *",
-    matchesSavedCommand("\"git\" -C /repo status", [{ action: "bash", resource: "git *" }]),
+    "git with -C flag not covered by git *",
+    !matchesSavedCommand("\"git\" -C /repo status", [{ action: "bash", resource: "git *" }]),
   );
   ok(
     "quoted spaces in non-head argument remain strict",
@@ -340,6 +339,113 @@ function testMatchesSavedCommand(): void {
   );
 }
 
+function testWildcardSafety(): void {
+  console.log("\n== wildcard safety ==");
+
+  const allows = (command: string, resource: string): boolean => matchesSavedCommand(command, [{ action: "bash", resource }]);
+  const any = (command: string): boolean => allows(command, "*");
+
+  // Broad rules saved by earlier versions must no longer approve these.
+  const blocked: Array<[string, string]> = [
+    ["env git reset --hard", "env *"],
+    ["command rm -rf src", "command *"],
+    ["python -c 'import os'", "python *"],
+    ["python3 x.py", "python3 *"],
+    ["py x.py", "py *"],
+    ["node -e 1", "node *"],
+    ["npx --yes some-pkg", "npx *"],
+    ["npm run build", "npm run *"],
+    ["export NODE=rm", "export *"],
+    ["$NODE -rf src", "$NODE *"],
+    ["PATH=/tmp/evil python x.py", "python *"],
+    ["GIT_EXTERNAL_DIFF=calc git diff", "git diff *"],
+    ["git diff --output=src/server.ts", "git diff *"],
+    ["git diff --out=src/server.ts", "git diff *"],
+    ["git diff --ext-diff", "git diff *"],
+    ["git grep -Ocalc foo", "git *"],
+    ["git fetch origin +main:main", "git *"],
+    ["git reset --hard", "git *"],
+    ["git push --force", "git *"],
+    ["git -c core.pager=calc log", "git *"],
+    ["git log $EXTRA", "git log *"],
+    ["rm -rf src", "rm *"],
+    ["for f in a; do rm $f; done", "do *"],
+    ["find . -delete", "find *"],
+    ["find . '-exec' rm \\;", "find *"],
+    ["find . -del\\\nete", "find *"],
+    ["find . {-delete,}", "find *"],
+    ["find . -del*", "find *"],
+    ["find . -?????e", "find *"],
+    ["find . [-]delete", "find *"],
+    ["sort -?", "sort *"],
+    ["git diff *", "git diff *"],
+    ["gh search issues x*", "gh search *"],
+    ["fd -Hx rm", "fd *"],
+    ["rg --pre=sh foo", "rg *"],
+    ["sort -uo src/a.ts b", "sort *"],
+    ["tree -o out", "tree *"],
+    ["printf -v PATH /tmp/evil", "printf *"],
+    ["uniq a b", "uniq *"],
+    ["npm test --script-shell=calc", "npm test *"],
+    ["cargo test --config target.runner=calc", "cargo test *"],
+    ["kubectl get pods --kubeconfig=evil", "kubectl get *"],
+    ["gh pr merge 1", "gh pr *"],
+    ["/tmp/ls", "*"],
+    ["l$X", "*"],
+    [">/dev/null rm x", "*"],
+  ];
+  for (const [command, resource] of blocked) {
+    ok(`not approved by ${resource}: ${JSON.stringify(command)}`, !allows(command, resource));
+  }
+
+  const allowed: Array<[string, string]> = [
+    ["git log --oneline -5", "git log *"],
+    ["git diff --exit-code", "git diff *"],
+    ["git log --format='%h $x'", "git log *"],
+    ["command -v node", "command *"],
+    ["find src -name '*.ts'", "find *"],
+    ["find src -name \"*.ts\"", "find *"],
+    ["find src -name \\*.ts", "find *"],
+    ["cat *.ts", "cat *"],
+    ["sort -u", "sort *"],
+    ["ls | uniq -c", "*"],
+    ["gh pr view 12", "gh pr view *"],
+    ["echo \"${HOME}\" $USER ${#x} ${a[0]}", "echo *"],
+    ["cat a \\\n  b", "cat *"],
+  ];
+  for (const [command, resource] of allowed) {
+    const rules = [resource, "ls *"].map((r) => ({ action: "bash", resource: r }));
+    ok(`approved by ${resource}: ${JSON.stringify(command)}`, matchesSavedCommand(command, rules));
+  }
+
+  // Exact rules still work for commands that cannot use wildcards.
+  ok("exact rule approves the same text", allows("python x.py  --fast", "python x.py --fast"));
+  ok("exact rule rejects extra args", !allows("python x.py --fast -y", "python x.py --fast"));
+  ok("exact rule does not unquote the command word", !allows('"python x.py"', "python x.py"));
+  deepEq("command ending in ' *' cannot be remembered", suggestSavePatterns("git status && rm -rf *"), []);
+  deepEq("gh suggests three words", suggestSavePatterns("gh pr view 12"), ["gh pr view *"]);
+  deepEq("command -v suggestion", suggestSavePatterns("command -v node"), ["command -v *"]);
+
+  // Inputs that used to hide a command from the splitter.
+  const hidden = [
+    "echo $'\\''; rm -rf x; echo \\'",
+    "echo ${x:- #}; rm x",
+    "echo ${x:-'}'}; rm x",
+    "echo $[1]",
+    "echo ${!x}",
+    "echo \"$\\\n(rm x)\"",
+    "cat <\\\n< EOF\n'\nEOF\nrm x\necho '",
+    "echo a\r#; rm x",
+    "echo a \\\r\nrm x",
+    "echo a \\\n# '\ntrue '; rm x\n'",
+  ];
+  for (const command of hidden) {
+    ok(`ambiguous: ${JSON.stringify(command)}`, splitShellCommands(command).ambiguous && !any(command));
+  }
+  deepEq("escaped space before # is not a comment", splitShellCommands("echo \\ #; rm -rf x").commands, ["echo \\ #", "rm -rf x"]);
+  deepEq("continuation before # keeps the comment", splitShellCommands("echo a \\\n# c\nrm x").commands, ["echo a", "rm x"]);
+}
+
 function main(): void {
   console.log("W1-A shell-rules tests");
   testSplitBasic();
@@ -349,6 +455,7 @@ function main(): void {
   testSuggest();
   testMatchesPattern();
   testMatchesSavedCommand();
+  testWildcardSafety();
 
   console.log(`\n${checks} checks, ${failures} failures`);
   if (failures > 0) process.exit(1);

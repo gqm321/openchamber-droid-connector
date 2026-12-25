@@ -1769,7 +1769,10 @@ export class SessionManager {
     if (first?.confirmationType === "exit_spec_mode") return this.onPlanApproval(s, first, p.options ?? []);
 
     const niubash = extractNiubashCommands(uses);
-    if (niubash.allNiubash && niubash.commands.length > 0 && this.permissionStore !== undefined) {
+    // Sandbox and Droid Shield violations carry the same command but ask something else,
+    // so saved rules neither answer them nor get written from them.
+    const rulesApply = niubash.allNiubash && niubash.commands.length > 0 && uses.every(isPlainMcpUse);
+    if (rulesApply && this.permissionStore !== undefined) {
       const rules = this.permissionStore.activeForProject(s.info.directory);
       if (niubash.commands.every((cmd) => matchesSavedCommand(cmd, rules, "bash"))) {
         return Promise.resolve(ToolConfirmationOutcome.ProceedOnce);
@@ -1782,26 +1785,13 @@ export class SessionManager {
     const permission = niubash.allNiubash ? "bash" : allMcpCalls(first?.details) ? "mcp" : permissionName(first?.confirmationType);
 
     let always: string[] = [];
-    const niubashSaveable =
-      niubash.allNiubash &&
-      niubash.commands.length > 0 &&
-      niubash.commands.every((cmd) => {
-        const split = splitShellCommands(cmd);
-        return !split.ambiguous && split.commands.length > 0;
-      });
     if (niubash.allNiubash) {
-      if (niubashSaveable) {
-        const merged: string[] = [];
-        const seen = new Set<string>();
-        for (const cmd of niubash.commands) {
-          for (const pat of suggestSavePatterns(cmd)) {
-            if (pat !== "" && !seen.has(pat)) {
-              seen.add(pat);
-              merged.push(pat);
-            }
-          }
-        }
-        always = merged;
+      if (rulesApply) {
+        const suggested = niubash.commands.map((cmd) => {
+          const split = splitShellCommands(cmd);
+          return split.ambiguous || split.commands.length === 0 ? [] : suggestSavePatterns(cmd);
+        });
+        if (suggested.every((patterns) => patterns.length > 0)) always = [...new Set(suggested.flat())];
       }
     } else if (optionValues.has(ToolConfirmationOutcome.ProceedAlwaysTools) || optionValues.has(ToolConfirmationOutcome.ProceedAlwaysServer)) {
       const names = uses
@@ -2157,6 +2147,14 @@ function allMcpCalls(details: Json | undefined): boolean {
   const calls = details?.calls;
   if (!Array.isArray(calls) || calls.length === 0) return false;
   return (calls as Json[]).every((c) => (c.confirmation as Json | undefined)?.type === "mcp_tool");
+}
+
+function isPlainMcpUse(use: { confirmationType?: string; details?: Json }): boolean {
+  if (use.confirmationType === "mcp_tool") return true;
+  if (use.confirmationType !== "script") return false;
+  const calls = use.details?.calls;
+  if (!Array.isArray(calls) || calls.length === 0) return false;
+  return (calls as Json[]).every((c) => (c.confirmation as Json | undefined)?.type === "mcp_tool" && c.alwaysAsk !== true);
 }
 
 export interface ExtractedNiubashCommands {
